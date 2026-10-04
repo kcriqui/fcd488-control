@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.build-venv/
+
+# PyInstaller output (the exe is published as a GitHub Release, not committed)
+build/
+*.spec
+dist/*.exe
+
+# Session logs and CSV captures from the app
+logs/
+*.csv

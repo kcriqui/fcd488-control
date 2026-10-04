@@ -1,0 +1,120 @@
+# FCD488 Control
+
+Windows GUI for the JDSU (now Lumentum) **FCD488 / FCD488FC** 488 nm frequency-doubled diode lasers.
+It was written in 2026 from the FCD488 User's Manual (`../FCD488_001 Manual.pdf`, JDSU 21097631 Rev 001)
+and the bench notes in `../commands.txt`, after the original JDSU GUI went missing.
+
+## Running
+
+```
+pip install -r requirements.txt
+python fcd488_control.py
+```
+
+To get a standalone `FCD488 Control.exe`, run `build_exe.bat`. The output goes in `dist\`.
+
+Pick **Simulator (no hardware)** in the Port list to try the GUI without a laser.
+The **Simulator** menu can open the interlock, raise a base-plate alarm or restart warm-up.
+
+## Logs
+
+Every Connect starts a session in the `logs` folder next to the exe or script. If that folder
+isn't writable, `Documents\FCD488 Control logs` is used instead. **Settings → Open log folder**
+opens it. Each session writes:
+
+- `YYYYMMDD_HHMMSS_<port>_console.log`: everything shown in the Console, plus a header with the
+  version, port, line ending and stability criteria.
+- `YYYYMMDD_HHMMSS_<port>_serial.log`: every command sent and the exact bytes received, with
+  timing. Unsolicited bytes, such as the power-up banner, are logged too. About 2 MB per hour at 2 Hz.
+- CSV chart data, if **Log to CSV** is on (it saves to the same folder by default).
+
+`"FCD488 Control.exe" --selftest` runs the simulator for about 12 s and writes
+`logs\selftest_result.txt` (PASS/FAIL). It's a quick check that the exe works on a new PC.
+The ready-built exe and a one-page `LAB CHECKLIST.txt` are in `dist\`.
+
+## Wiring (HD15 on the laser head)
+
+| HD15 | Signal | DB9 (PC) |
+|---|---|---|
+| 4 | TxD (laser out) | 2 |
+| 6 | RxD (laser in) | 3 |
+| 10 | RS-232 ground | 5 |
+| 1–3 | Interlock: jumper to enable | – |
+
+Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 8N1, no flow control.
+
+## What it does
+
+- **Laser ON / OFF.** OFF is always available and is also bound to **Esc**. ON is disabled while
+  `GET_ALARM` reports `INTERLOCK`.
+- **Mode.** Power mode (constant power) is the default; current mode is selectable and asks for
+  confirmation the first time. Setpoint limits come from the laser: `GET_PWR_LIM` for power mode,
+  and 0.95 × `GET_CUR_LIM` for current mode.
+- **Live chart.** Diode current (left axis, mA) and output power (right axis, mW) on one time axis.
+  The window can be 1 min, 10 min, 1 h or all data, and you can pause/resume, clear, and save a PNG.
+- **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures, alarms.
+- **Status** is read every 3 s: base plate, diode and waveguide temperatures (with setpoints),
+  both TEC currents, interlock (open/closed, taken from `GET_ALARM`), alarms, operating hours and firmware.
+- **Startup / stability state** (Laser panel): **Off → Ramping → Settling → Stable**, or **Alarm**.
+  It's worked out by this tool. The laser's own "in spec" bit in `QUERY` isn't verified yet.
+  - *Stable* means that, for the whole hold time (default 30 s), power stays within ±1 % of the
+    setpoint, power noise is below 0.5 % RMS, the diode and waveguide temperatures are within
+    ±0.05 °C of their setpoints, and there are no alarms.
+  - Once stable, the limits loosen ×2 so the indicator doesn't flicker. After an alarm clears,
+    a fresh hold period is required.
+  - Diode current is **not** checked by default, because it normally wanders while the power
+    servo holds output. A current-trend check can be turned on.
+  - The chart marks "Output on", "Stable after m:ss" (time to stable) and "Stable again".
+    The state is also logged to the CSV.
+  - The thresholds are placeholders and can be changed under **Settings → Stability criteria…**
+    (saved between sessions). Tune them from a cold-start log.
+- **Alarms** (reported by the laser via `GET_ALARM`) are shown in plain language in the Status
+  section and in a red banner under the connection bar. Hover over the Alarms row for details.
+  A base-plate temperature alarm shows a countdown to the manual's 2-minute automatic shutdown.
+  Alarm texts the GUI doesn't recognise are still shown, marked "Undocumented".
+- **Warnings** are worked out by this tool, not reported by the laser. They show in amber:
+  - *Power not in spec*: in power mode with emission on, power is more than ±3 % (min ±0.3 mW)
+    off the setpoint for 5 s.
+  - *Base plate running hot*: the base plate is at 40 °C or more (the laser's own limit is about 45 °C).
+  - *Diode / waveguide temperature off setpoint*: more than ±0.5 °C from the setpoint for 10 s.
+- **Console.** Sends any raw command, e.g. `HELP` or the undocumented commands in `commands.txt`.
+  `PWD` (service login) is blocked. **Capture QUERY** sends `QUERY` and prints it decoded per
+  Table 10, labelled unverified.
+
+## Polling
+
+The fast poll (selectable 0.5–5 Hz) sends `GC` and `GP`. The slow poll sends
+`GBT GLT GWT GLTC GWTC GA`. On connect the GUI sends `SE OFF` (echo off) and reads
+`GV GOH GCL GPL GPS GCS GLTS GWTS GM`.
+
+## Things to verify on real hardware
+
+These were written from the manual and haven't been tested against a laser yet:
+
+1. **Line ending.** Commands are sent with a bare CR (`EOL` in `fcd488_protocol.py`). If the laser
+   doesn't answer, try `"\r\n"`.
+2. **Reply framing.** A reply is considered complete after 50 ms of silence. Watch the Console for
+   replies that are cut off or merged.
+3. **Warm-up.** The manual says control commands are silently ignored during warm-up (LEDs orange).
+   The GUI reports an un-acknowledged command as a warning; it can't detect warm-up directly.
+4. **Alarm texts.** It isn't documented what `GET_ALARM` returns when there are no alarms.
+   `NONE`, `OK` and an empty reply are all treated as "no alarms". Only `CUR` and `INTERLOCK`
+   appear in the manual. The base-plate and -5 V alarm names are guesses, matched loosely
+   (`BASE`/`PLATE`/`BP`/`BT` and `5V`/`NEG`/`VEE`). Add the real texts to `_ALARM_CATALOG`
+   in `fcd488_protocol.py` once seen.
+5. **`GET_MODE` format.** The manual shows both `MODE: I 500mA` and `MODE_PWR`; both are parsed.
+6. **`GET_CUR_LIM`.** It read 850 mA on the bench; the manual says 950 mA. The GUI uses whatever the laser reports.
+7. **Emission state** is taken from the last acknowledged ON/OFF command; there is no documented
+   query for it. `QUERY` (digital input bit 1) may provide it once its scaling is checked.
+8. **`QUERY` (Table 10).** The "ok/bad" bits are assumed to be 0 = ok, 1 = bad. The manual's
+   example reply fits this: its internal-fault bit and internal-fault LED bit agree. Scaling for
+   items 1 and 5 isn't given, and item 6's formula doesn't give sensible values. To pin this down,
+   capture `QUERY` with the laser off, on and in spec, with the interlock pulled, and in current
+   mode, and compare against `GC`/`GP`/`GLT`/`GWTC` and the rear LEDs.
+
+## Files
+
+- `fcd488_control.py`: the GUI (PySide6 + pyqtgraph).
+- `fcd488_protocol.py`: serial transport, reply parsing, the `FCD488` driver and the simulator.
+  It has no GUI dependencies.
+- `test_fcd488_protocol.py`: unit tests (`python test_fcd488_protocol.py`).

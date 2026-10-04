@@ -1,0 +1,231 @@
+"""Tests for fcd488_protocol. Run with:  python -m pytest  (or python test_fcd488_protocol.py)"""
+
+import math
+import time
+import unittest
+
+from fcd488_protocol import (ALARM, FCD488, OFF, RAMPING, SETTLING, STABLE,
+                             HealthMonitor, LaserError, LinkError,
+                             SimTransport, SimulatedFCD488, StabilityCriteria,
+                             StabilityTracker, clean_reply, decode_query,
+                             describe_alarm, parse_alarms, parse_mode,
+                             parse_number)
+
+
+class ParsingTests(unittest.TestCase):
+    """Reply formats copied from the manual's examples."""
+
+    def test_clean_reply_strips_prompt_and_echo(self):
+        self.assertEqual(clean_reply("GET_CUR\r\n>501.2 mA\r\n>", "GET_CUR"), "501.2 mA")
+        self.assertEqual(clean_reply(">19.98 mW\r\n>"), "19.98 mW")
+
+    def test_numbers(self):
+        self.assertEqual(parse_number("501.2 mA"), 501.2)
+        self.assertEqual(parse_number("-305.0 mA"), -305.0)
+        self.assertEqual(parse_number("32 C"), 32.0)
+
+    def test_errors_raise(self):
+        for token in ("VALUE_RANGE", "SYNTAX", "NO_PWD", "INTERNAL_ERROR"):
+            with self.assertRaises(LaserError):
+                parse_number(token)
+
+    def test_mode_formats(self):
+        self.assertEqual(parse_mode("MODE: I 500mA"), ("I", 500.0))
+        self.assertEqual(parse_mode("MODE: P 20mW"), ("P", 20.0))
+        self.assertEqual(parse_mode("MODE_PWR")[0], "P")
+        self.assertEqual(parse_mode("MODE_CUR")[0], "I")
+
+    def test_alarms(self):
+        self.assertEqual(parse_alarms("CUR; INTERLOCK"), ["CUR", "INTERLOCK"])
+        self.assertEqual(parse_alarms(""), [])
+        self.assertEqual(parse_alarms("NONE"), [])
+
+
+class SimulatorTests(unittest.TestCase):
+    def setUp(self):
+        self.sim = SimulatedFCD488(warmup_s=0.0)
+        self.laser = FCD488(SimTransport(self.sim))
+
+    def test_init_session(self):
+        info = self.laser.init_session()
+        self.assertEqual(info.mode, "P")
+        self.assertEqual(info.pwr_limit, 25)
+        self.assertEqual(info.cur_limit, 850)
+        self.assertFalse(self.sim.echo)
+
+    def test_power_mode_tracks_setpoint(self):
+        self.laser.set_mode("P", 15)
+        self.laser.laser_on()
+        self.sim._current = 0
+        time.sleep(0.05)
+        for _ in range(3):  # let the 0.6 s servo settle
+            time.sleep(1.2)
+            self.laser.power()
+        self.assertAlmostEqual(self.laser.power(), 15, delta=0.5)
+
+    def test_current_mode_and_limits(self):
+        self.laser.set_mode("I", 450)
+        self.assertEqual(self.sim.mode, "I")
+        with self.assertRaises(LaserError):
+            self.laser.set_mode("I", 900)   # > 0.95 * 850
+        with self.assertRaises(LaserError):
+            self.laser.set_mode("P", 30)    # > 25 mW limit
+
+    def test_interlock(self):
+        self.sim.interlock_closed = False
+        self.assertIn("INTERLOCK", self.laser.status()["alarms"])
+        with self.assertRaises(LaserError):
+            self.laser.laser_on()
+
+    def test_warmup_ignores_active_commands(self):
+        laser = FCD488(SimTransport(SimulatedFCD488(warmup_s=60)))
+        with self.assertRaises(LinkError):
+            laser.laser_on()
+        self.assertGreaterEqual(laser.current(), 0)  # passive reads still work
+
+    def test_long_and_short_names(self):
+        self.assertEqual(self.laser.raw("GET_PWR_LIM"), self.laser.raw("GPL"))
+
+
+class AlarmTests(unittest.TestCase):
+    def test_documented_alarms(self):
+        self.assertEqual(describe_alarm("INTERLOCK").title, "Interlock open")
+        self.assertTrue(describe_alarm("INTERLOCK").verified)
+        self.assertEqual(describe_alarm("CUR").title, "Diode current at limit")
+
+    def test_guessed_alarm_names(self):
+        for code in ("BASE_TEMP", "BASE PLATE", "BP"):
+            info = describe_alarm(code)
+            self.assertEqual(info.severity, "critical", code)
+            self.assertFalse(info.verified)
+        for code in ("-5V", "NEG_5V", "VEE"):
+            self.assertEqual(describe_alarm(code).title, "-5 V supply fault", code)
+
+    def test_unknown_alarm(self):
+        self.assertIn("Undocumented", describe_alarm("WGP_TEMP_HI").title)
+
+
+class HealthMonitorTests(unittest.TestCase):
+    def test_power_warning_needs_persistence(self):
+        m = HealthMonitor()
+        m.update_sample(0.0, 15.0, "P", 20.0, emitting=True)
+        self.assertEqual(m.active, [])
+        m.update_sample(4.0, 15.0, "P", 20.0, emitting=True)
+        self.assertEqual(m.active, [])
+        m.update_sample(5.5, 15.0, "P", 20.0, emitting=True)
+        self.assertEqual([w.key for w in m.active], ["power"])
+        m.update_sample(6.0, 19.9, "P", 20.0, emitting=True)   # back in spec
+        self.assertEqual(m.active, [])
+
+    def test_no_power_warning_when_off_or_current_mode(self):
+        m = HealthMonitor()
+        for t in range(10):
+            m.update_sample(t, 0.0, "P", 20.0, emitting=False)
+            m.update_sample(t, 5.0, "I", 20.0, emitting=True)
+        self.assertEqual(m.active, [])
+
+    def test_temperature_warnings(self):
+        m = HealthMonitor()
+        hot = {"base_temp": 41.0, "ld_temp": 20.0, "wgp_temp": 32.0}
+        m.update_status(0.0, hot, 20.0, 31.06)
+        self.assertEqual([w.key for w in m.active], ["base"])   # immediate
+        m.update_status(11.0, hot, 20.0, 31.06)
+        self.assertEqual([w.key for w in m.active], ["base", "wgp_temp"])
+        m.update_status(12.0, {"base_temp": 30.0, "ld_temp": 20.0, "wgp_temp": 31.1},
+                        20.0, 31.06)
+        self.assertEqual(m.active, [])
+
+
+class StabilityTests(unittest.TestCase):
+    TEMPS_OK = {"ld_temp": 20.0, "wgp_temp": 31.06, "alarms": []}
+
+    def run_seq(self, tracker, start, stop, power, current=550.0, step=0.5, sp=20.0, mode="P"):
+        t = start
+        while t <= stop:
+            p = power(t) if callable(power) else power
+            i = current(t) if callable(current) else current
+            tracker.update_sample(t, i, p, mode, sp)
+            t += step
+        return tracker.state
+
+    def test_startup_sequence(self):
+        tr = StabilityTracker()
+        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        self.assertEqual(self.run_seq(tr, 0, 2, 0.0), OFF)
+        self.assertEqual(self.run_seq(tr, 2.5, 4, 8.0), RAMPING)
+        self.assertEqual(self.run_seq(tr, 4.5, 20, 20.0), SETTLING)   # window not full
+        self.assertIn("collecting", tr.reasons[-1])
+        self.assertEqual(self.run_seq(tr, 20.5, 40, 20.0), STABLE)
+        self.assertAlmostEqual(tr.time_to_stable, 32.0, delta=1.0)    # from first output at 2.5 s
+
+    def test_current_fluctuation_ignored_by_default(self):
+        tr = StabilityTracker()
+        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        wobble = lambda t: 550 + 15 * math.sin(t)                     # ±15 mA
+        self.assertEqual(self.run_seq(tr, 0, 40, 20.0, current=wobble), STABLE)
+
+    def test_current_trend_check_when_enabled(self):
+        tr = StabilityTracker(StabilityCriteria(current_slope_ma_min=2.0))
+        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        falling = lambda t: 800 - 0.5 * t                              # -30 mA/min
+        self.assertEqual(self.run_seq(tr, 0, 40, 20.0, current=falling), SETTLING)
+        self.assertTrue(any("current drifting" in r for r in tr.reasons))
+
+    def test_temperature_and_noise_block_stable(self):
+        tr = StabilityTracker()
+        tr.update_status({"ld_temp": 20.0, "wgp_temp": 31.30, "alarms": []}, 20.0, 31.06)
+        self.assertEqual(self.run_seq(tr, 0, 40, 20.0), SETTLING)
+        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        noisy = lambda t: 20.0 + (0.3 if int(t * 2) % 2 else -0.3)     # 1.5% RMS
+        self.assertEqual(self.run_seq(tr, 40.5, 80, noisy), SETTLING)
+        self.assertTrue(any("noise" in r for r in tr.reasons))
+
+    def test_hysteresis_and_alarm(self):
+        tr = StabilityTracker()
+        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        self.run_seq(tr, 0, 40, 20.0)
+        self.assertEqual(self.run_seq(tr, 40.5, 42, 20.3), STABLE)    # 1.5% stays inside 2x band
+        tr.update_status({**self.TEMPS_OK, "alarms": ["CUR"]}, 20.0, 31.06)
+        self.assertEqual(self.run_seq(tr, 42.5, 43, 20.0), ALARM)
+        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        self.assertEqual(self.run_seq(tr, 43.5, 60, 20.0), SETTLING)  # fresh 30 s hold needed
+        self.assertEqual(self.run_seq(tr, 60.5, 75, 20.0), STABLE)
+        self.assertAlmostEqual(tr.time_to_stable, 30.0, delta=1.0)    # first-time value kept
+
+    def test_simulated_startup_reaches_stable(self):
+        sim = SimulatedFCD488(warmup_s=0.0, startup_tau_s=1.0)
+        laser = FCD488(SimTransport(sim))
+        laser.laser_on()
+        tr = StabilityTracker(StabilityCriteria(window_s=3.0))
+        start = time.monotonic()
+        while time.monotonic() - start < 12 and tr.state != STABLE:
+            tr.update_status(laser.status(), 20.0, 31.06)
+            tr.update_sample(time.monotonic(), laser.current(), laser.power(), "P", 20.0)
+            time.sleep(0.1)
+        self.assertEqual(tr.state, STABLE, tr.reasons)
+
+
+class QueryTests(unittest.TestCase):
+    MANUAL_EXAMPLE = "(query) 1400;3106;0;1610;-34;39;2;41;0;2;360;2;0#"
+
+    def test_manual_example(self):
+        text = "\n".join(decode_query(self.MANUAL_EXAMPLE))
+        self.assertIn("WGP temperature: 31.06", text)
+        self.assertIn("Pump diode current: 805.0 mA", text)
+        self.assertIn("Internal fault: 1 = BAD", text)      # 41 = 0b00101001
+        self.assertIn("LED internal fault: 0 = LIT", text)  # consistent with bit 0
+        self.assertIn("Interlock fault: 0 = ok", text)
+        self.assertIn("10-13 (listed N/A): 2; 360; 2; 0", text)
+
+    def test_short_reply_rejected(self):
+        with self.assertRaises(LinkError):
+            decode_query("(query) 1;2;3#")
+
+    def test_simulator_query_reflects_interlock(self):
+        sim = SimulatedFCD488(warmup_s=0.0, interlock_closed=False)
+        text = "\n".join(decode_query(FCD488(SimTransport(sim)).raw("QUERY")))
+        self.assertIn("Interlock fault: 1 = BAD", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
