@@ -158,6 +158,7 @@ class HealthMonitor:
     BASE_WARN_C = 40.0          # laser alarm/limit is 45 °C
     TEMP_TOL_C = 0.5
     TEMP_HOLD_S = 10.0
+    TEMP_WARMUP_S = 60.0        # after LASER_ON the TECs need ~10-25 s to reach setpoint
     POWER_TOL_FRAC = 0.03
     POWER_TOL_MIN_MW = 0.3
     POWER_HOLD_S = 5.0
@@ -165,6 +166,7 @@ class HealthMonitor:
     def __init__(self):
         self._since: dict[str, float] = {}
         self._active: dict[str, HealthWarning] = {}
+        self._on_since: float | None = None
 
     @property
     def active(self) -> list[HealthWarning]:
@@ -173,6 +175,7 @@ class HealthMonitor:
     def reset(self) -> None:
         self._since.clear()
         self._active.clear()
+        self._on_since = None
 
     def _set(self, key: str, condition: bool, now: float, hold: float,
              title: str, detail: str) -> None:
@@ -193,7 +196,16 @@ class HealthMonitor:
                   f"{self.POWER_HOLD_S:g} s (tolerance ±{tol:.2f} mW).")
 
     def update_status(self, now: float, status: dict,
-                      ld_sp: float | None, wgp_sp: float | None) -> None:
+                      ld_sp: float | None, wgp_sp: float | None,
+                      laser_on: bool = True) -> None:
+        """laser_on: the TECs only regulate after LASER_ON (seen on the bench 2026-12-14);
+        while the laser is off they read 0 mA and sit at ambient, so the temperature
+        warnings are skipped then, and for TEMP_WARMUP_S after it turns on."""
+        if not laser_on:
+            self._on_since = None
+        elif self._on_since is None:
+            self._on_since = now
+        regulating = laser_on and now - self._on_since >= self.TEMP_WARMUP_S
         base = status.get("base_temp")
         self._set("base", base is not None and base >= self.BASE_WARN_C, now, 0.0,
                   "Base plate running hot",
@@ -201,7 +213,8 @@ class HealthMonitor:
                   "45 °C. Check the heat sink and airflow.")
         for key, name, value, sp in (("ld_temp", "Diode", status.get("ld_temp"), ld_sp),
                                      ("wgp_temp", "Waveguide", status.get("wgp_temp"), wgp_sp)):
-            drift = value is not None and sp is not None and abs(value - sp) > self.TEMP_TOL_C
+            drift = (regulating and value is not None and sp is not None
+                     and abs(value - sp) > self.TEMP_TOL_C)
             self._set(key, drift, now, self.TEMP_HOLD_S, f"{name} temperature off setpoint",
                       f"{name} at {value} °C vs setpoint {sp} °C (> ±{self.TEMP_TOL_C:g} °C); "
                       "the TEC may be saturating. Check heat-sinking.")

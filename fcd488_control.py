@@ -9,6 +9,7 @@ Every connection writes a console log and a raw serial trace to the logs folder.
 from __future__ import annotations
 
 import csv
+import math
 import platform
 import queue
 import re
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QMessageBox, QPlainTextEdit,
-                               QPushButton, QRadioButton, QSplitter,
+                               QPushButton, QRadioButton, QScrollArea, QSplitter,
                                QVBoxLayout, QWidget)
 
 from fcd488_protocol import (BAUD_RATES, BLOCKED_COMMANDS, DEFAULT_BAUD, FCD488,
@@ -193,6 +194,7 @@ class LiveChart(QWidget):
         self.pwr: list[float] = []
         self.window_s: float | None = 60
         self.paused = False
+        self.cur_max = LaserInfo.cur_limit   # left axis is fixed at 0..Imax (GCL)
 
         self.plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
         p1 = self.plot.getPlotItem()
@@ -200,20 +202,24 @@ class LiveChart(QWidget):
         p1.setLabel("left", "Diode current (mA)", color=CURRENT_COLOR)
         p1.setLabel("right", "Output power (mW)", color=POWER_COLOR)
         p1.setLabel("bottom", "Time")
-        p1.setMouseEnabled(x=False, y=True)
+        p1.setMouseEnabled(x=False, y=False)   # fixed scales: no mouse zoom/pan
+        p1.setMenuEnabled(False)               # its 'View All' would re-autoscale
+        p1.hideButtons()                       # the corner 'A' autoscale button
         p1.setClipToView(True)
         p1.setDownsampling(auto=True, mode="peak")
         p1.vb.setAutoVisible(y=True)
 
         # Second view box for the power trace, sharing the x axis.
         self.vb2 = pg.ViewBox()
-        self.vb2.setMouseEnabled(x=False, y=True)
+        self.vb2.setMouseEnabled(x=False, y=False)
+        self.vb2.setMenuEnabled(False)
         self.vb2.setAutoVisible(y=True)
         p1.showAxis("right")
         p1.scene().addItem(self.vb2)
         p1.getAxis("right").linkToView(self.vb2)
         p1.getAxis("right").setGrid(False)  # grid follows the left (current) axis only
         self.vb2.setXLink(p1)
+        self.vb2.setLimits(yMin=0)        # power never goes below 0 mW
         p1.vb.sigResized.connect(self._sync_views)
 
         legend = p1.addLegend(offset=(10, 10))
@@ -230,6 +236,17 @@ class LiveChart(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.plot)
+        self.set_current_max(self.cur_max)
+
+    def set_current_max(self, ma: float) -> None:
+        """Fix the current axis at 0 up to the current limit rounded up to the next 100 mA
+        (850 -> 900), so the start-up peak, which reaches ~858 mA, stays in view."""
+        self.cur_max = ma
+        top = (math.floor(ma / 100) + 1) * 100
+        vb = self.plot.getPlotItem().vb
+        vb.setLimits(yMin=0)
+        vb.disableAutoRange(axis=pg.ViewBox.YAxis)
+        vb.setYRange(0, top, padding=0)
 
     def add_marker(self, t: float, text: str, color: str) -> None:
         line = pg.InfiniteLine(pos=t, angle=90, movable=False,
@@ -258,7 +275,7 @@ class LiveChart(QWidget):
         for m in self.markers:
             self.plot.getPlotItem().removeItem(m)
         self.markers.clear()
-        self.plot.getPlotItem().enableAutoRange(y=True)
+        self.set_current_max(self.cur_max)
         self.vb2.enableAutoRange(y=True)
         self.redraw()
 
@@ -367,11 +384,21 @@ class CriteriaDialog(QDialog):
         return c
 
 
+def port_sort_key(p) -> tuple:
+    """USB-serial adapters first, then other ports, each in natural order (COM2 before COM10)."""
+    usb = p.vid is not None or "USB" in f"{p.device} {p.description} {p.hwid}".upper()
+    natural = [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.device)]
+    return (not usb, natural)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME}  {APP_VERSION}")
-        self.resize(1280, 820)
+        # Fit small laptop screens (e.g. 1920x1080 at 150% scaling) instead of
+        # running off the bottom of the screen.
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1280, avail.width()), min(820, avail.height() - 40))
         self.settings = QSettings("Starlight Photonics", APP_NAME)
 
         self.worker: LaserWorker | None = None
@@ -413,7 +440,14 @@ class MainWindow(QMainWindow):
         self.banner_timer.start(1000)
 
         split = QSplitter(Qt.Orientation.Horizontal)
-        split.addWidget(self._build_left_panel())
+        # The left column scrolls, so its height doesn't force the window taller than the screen.
+        left = QScrollArea()
+        left.setWidget(self._build_left_panel())
+        left.setWidgetResizable(True)
+        left.setFrameShape(QFrame.Shape.NoFrame)
+        left.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left.setMinimumWidth(320)
+        split.addWidget(left)
 
         right = QSplitter(Qt.Orientation.Vertical)
         right.addWidget(self._build_chart_panel())
@@ -651,13 +685,15 @@ class MainWindow(QMainWindow):
     def _refresh_ports(self) -> None:
         current = self.port_combo.currentData() or self.settings.value("port", SIM_PORT)
         self.port_combo.clear()
-        self.port_combo.addItem("Simulator (no hardware)", SIM_PORT)
         try:
             from serial.tools import list_ports
-            for p in sorted(list_ports.comports(), key=lambda p: p.device):
+            for p in sorted(list_ports.comports(), key=port_sort_key):
+                if p.description == "n/a":
+                    continue    # Linux placeholder ttyS0..31 with no hardware behind them
                 self.port_combo.addItem(f"{p.device} – {p.description}", p.device)
         except ImportError:
             pass
+        self.port_combo.addItem("Simulator (no hardware)", SIM_PORT)
         idx = self.port_combo.findData(current)
         self.port_combo.setCurrentIndex(max(idx, 0))
 
@@ -701,6 +737,8 @@ class MainWindow(QMainWindow):
         """Returns False if the user cancelled."""
         if not self.worker:
             return True
+        if turn_off is None and (self.sim is not None or not self._laser_is_on()):
+            turn_off = False    # simulator, or the laser is already off: nothing to ask
         if turn_off is None:
             answer = QMessageBox.question(
                 self, APP_NAME, "Turn the laser off before disconnecting?",
@@ -723,6 +761,7 @@ class MainWindow(QMainWindow):
         self.link_label.setStyleSheet("color:#1e8e3e; font-weight:bold")
         self.status_labels["version"].setText(info.version)
         self.status_labels["hours"].setText(info.op_hours)
+        self.chart.set_current_max(info.cur_limit)
         self._log(f"Firmware {info.version}; limits {info.cur_limit:g} mA / "
                   f"{info.pwr_limit:g} mW; mode {info.mode}", "info")
         # Show the laser's actual mode and setpoints.
@@ -773,6 +812,12 @@ class MainWindow(QMainWindow):
             self.state_chip.setStyleSheet("")
             self.state_detail.setText("")
         self._update_on_button()
+
+    def _laser_is_on(self) -> bool:
+        """On if LASER_ON was acknowledged, or (connected mid-run) the diode is drawing current."""
+        if self.emission is not None:
+            return self.emission
+        return self.chart.cur[-1] > 1.0 if self.chart.cur else False
 
     def _update_on_button(self) -> None:
         interlock = "INTERLOCK" in self.alarms
@@ -839,7 +884,7 @@ class MainWindow(QMainWindow):
             else f"color:{AMBER}; font-weight:bold"
             if base is not None and base >= HealthMonitor.BASE_WARN_C else "")
         self.monitor.update_status(time.monotonic(), s, self.info.ld_temp_sp,
-                                   self.info.wgp_temp_sp)
+                                   self.info.wgp_temp_sp, laser_on=self._laser_is_on())
         self.tracker.update_status(s, self.info.ld_temp_sp, self.info.wgp_temp_sp)
         self._refresh_alerts()
         self._update_on_button()

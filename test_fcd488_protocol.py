@@ -126,13 +126,40 @@ class HealthMonitorTests(unittest.TestCase):
 
     def test_temperature_warnings(self):
         m = HealthMonitor()
+        w = HealthMonitor.TEMP_WARMUP_S
         hot = {"base_temp": 41.0, "ld_temp": 20.0, "wgp_temp": 32.0}
-        m.update_status(0.0, hot, 20.0, 31.06)
+        m.update_status(0.0, hot, 20.0, 31.06)                   # laser on from t=0
         self.assertEqual([w.key for w in m.active], ["base"])   # immediate
-        m.update_status(11.0, hot, 20.0, 31.06)
+        m.update_status(w, hot, 20.0, 31.06)                     # warm-up over, drift starts
+        self.assertEqual([w.key for w in m.active], ["base"])
+        m.update_status(w + 11.0, hot, 20.0, 31.06)
         self.assertEqual([w.key for w in m.active], ["base", "wgp_temp"])
-        m.update_status(12.0, {"base_temp": 30.0, "ld_temp": 20.0, "wgp_temp": 31.1},
+        m.update_status(w + 12.0, {"base_temp": 30.0, "ld_temp": 20.0, "wgp_temp": 31.1},
                         20.0, 31.06)
+        self.assertEqual(m.active, [])
+
+    def test_no_temperature_warnings_while_laser_off(self):
+        # Bench 2026-12-14: laser off, TECs idle at ambient, far from setpoint.
+        m = HealthMonitor()
+        idle = {"base_temp": 19.3, "ld_temp": 19.55, "wgp_temp": 19.6}
+        for t in range(0, 300, 3):
+            m.update_status(float(t), idle, 20.0, 44.24, laser_on=False)
+        self.assertEqual(m.active, [])
+
+    def test_no_temperature_warnings_during_warmup(self):
+        m = HealthMonitor()
+        cold = {"base_temp": 18.2, "ld_temp": 23.1, "wgp_temp": 31.3}
+        for t in range(0, int(HealthMonitor.TEMP_WARMUP_S), 3):
+            m.update_status(float(t), cold, 20.0, 44.24, laser_on=True)
+        self.assertEqual(m.active, [])
+
+    def test_temperature_warning_clears_when_laser_turns_off(self):
+        m = HealthMonitor()
+        drift = {"base_temp": 18.2, "ld_temp": 20.0, "wgp_temp": 46.0}
+        for t in range(0, 100, 3):
+            m.update_status(float(t), drift, 20.0, 44.24, laser_on=True)
+        self.assertEqual([w.key for w in m.active], ["wgp_temp"])
+        m.update_status(101.0, drift, 20.0, 44.24, laser_on=False)
         self.assertEqual(m.active, [])
 
 
