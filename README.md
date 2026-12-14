@@ -56,9 +56,12 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
 - **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures, alarms.
 - **Status** is read every 3 s: base plate, diode and waveguide temperatures (with setpoints),
   both TEC currents, interlock (open/closed, taken from `GET_ALARM`), alarms, operating hours and firmware.
-- **Startup / stability state** (Laser panel): **Off → Ramping → Settling → Stable**, or **Alarm**.
-  It's worked out by this tool. The laser's own "in spec" bit in `QUERY` isn't verified yet.
-  - *Stable* means that, for the whole hold time (default 30 s), power stays within ±1 % of the
+- **Laser panel:** the LASER ON and LASER OFF buttons, with the one that matches the laser highlighted,
+  and a state: **OFF → SETTLING → ON**. SETTLING runs from LASER ON (TEC warm-up, the current ramp,
+  the laser's own dropouts, any alarm) until the output is stable; hover over it to see why it isn't
+  ON yet. It's worked out by this tool; the laser's own settling indication (the blinking top LED)
+  isn't read yet. The CSV keeps the finer internal states (Off, Ramping, Settling, Stable, Alarm).
+  - *Stable* (shown as ON) means that, for the whole hold time (default 30 s), power stays within ±1 % of the
     setpoint, power noise is below 0.5 % RMS, and there are no alarms. Temperatures don't count:
     the laser retunes its waveguide setpoint while running, and stable output is what matters.
   - Once stable, the limits loosen ×2 so the indicator doesn't flicker. After an alarm clears,

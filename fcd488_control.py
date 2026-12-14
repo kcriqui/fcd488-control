@@ -570,38 +570,26 @@ class MainWindow(QMainWindow):
         col = QVBoxLayout(panel)
         col.setContentsMargins(0, 0, 0, 0)
 
-        # Emission
-        g = QGroupBox("Laser")
+        # Laser: ON/OFF buttons (the one matching the laser is highlighted) and the state
+        g = QGroupBox()    # untitled: laser
         v = QVBoxLayout(g)
         row = QHBoxLayout()
         self.on_btn = QPushButton("LASER ON")
         self.off_btn = QPushButton("LASER OFF  (Esc)")
-        for b, color in ((self.on_btn, "#1e8e3e"), (self.off_btn, "#c5221f")):
+        for b in (self.on_btn, self.off_btn):
             b.setMinimumHeight(48)
-            b.setStyleSheet(f"QPushButton {{ background:{color}; color:white; font-weight:bold;"
-                            f" border-radius:4px; }} QPushButton:disabled {{ background:#9aa0a6; }}")
             row.addWidget(b, 1)
         self.on_btn.clicked.connect(self._laser_on)
         self.off_btn.clicked.connect(self._laser_off)
         v.addLayout(row)
-        self.emission_label = QLabel("Emission: —")
-        v.addWidget(self.emission_label)
         state_row = QHBoxLayout()
         state_row.addWidget(QLabel("State"))
         self.state_chip = QLabel("—")
         self.state_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.state_chip.setMinimumWidth(110)
-        self.state_chip.setToolTip(
-            "Computed by this tool from power, power noise, temperatures and alarms "
-            "(Settings > Stability criteria). The laser's own 'in spec' bit in QUERY "
-            "is not verified yet.")
         state_row.addWidget(self.state_chip)
         state_row.addStretch(1)
         v.addLayout(state_row)
-        self.state_detail = QLabel()
-        self.state_detail.setWordWrap(True)
-        self.state_detail.setStyleSheet("color:#5f6368")
-        v.addWidget(self.state_detail)
         col.addWidget(g)
 
         # Mode and setpoint
@@ -874,7 +862,6 @@ class MainWindow(QMainWindow):
         if not on:
             self.emission = None
             self.alarms = []
-            self.emission_label.setText("Emission: —")
             self.status_labels["interlock"].setText("—")
             self.status_labels["interlock"].setStyleSheet("")
             self.monitor.reset()
@@ -883,8 +870,7 @@ class MainWindow(QMainWindow):
             self.tracker.reset()
             self.state_chip.setText("—")
             self.state_chip.setStyleSheet("")
-            self.state_detail.setText("")
-            self.state_detail.hide()
+            self.state_chip.setToolTip("")
         self._update_on_button()
 
     def _laser_is_on(self) -> bool:
@@ -897,6 +883,15 @@ class MainWindow(QMainWindow):
         interlock = "INTERLOCK" in self.alarms
         self.on_btn.setEnabled(self.is_connected and not interlock)
         self.on_btn.setToolTip("Interlock open (HD15 pins 1-3)" if interlock else "")
+        # Highlight the button that matches the laser; the other is greyed out.
+        on = self.is_connected and self._laser_is_on()
+        for b, color, active in ((self.on_btn, GREEN, self.is_connected and on),
+                                 (self.off_btn, RED, self.is_connected and not on)):
+            b.setStyleSheet(
+                f"QPushButton {{ background:{color}; color:white; font-weight:bold;"
+                f" border:3px solid #202124; border-radius:4px; }}" if active else
+                "QPushButton { background:#e8eaed; color:#5f6368; border:1px solid #dadce0;"
+                " border-radius:4px; } QPushButton:disabled { color:#9aa0a6; }")
 
     # ---------------- worker callbacks ----------------
     def _on_sample(self, t: float, cur: float, pwr: float) -> None:
@@ -1030,10 +1025,8 @@ class MainWindow(QMainWindow):
             self._log(f"Mode set: {'power' if mode == 'P' else 'current'} {value:g} "
                       f"{'mW' if mode == 'P' else 'mA'}", "info")
         if action in ("on", "off"):
-            self.emission_label.setText(f"Emission: {'ON' if self.emission else 'OFF'}"
-                                        "  (last command acknowledged)")
-            self.emission_label.setStyleSheet(
-                "color:#c5221f; font-weight:bold" if self.emission else "")
+            self._update_on_button()
+            self._show_state(time.time())
 
     def _open_session_logs(self, port: str, baud: int) -> None:
         self._close_session_logs()
@@ -1059,19 +1052,24 @@ class MainWindow(QMainWindow):
         self.console_log = self.serial_log = None
 
     def _show_state(self, now: float) -> None:
+        """Three states for the user (Kevin, 2026-12-14): OFF while the laser is off,
+        SETTLING from LASER ON (TEC warm-up, ramp, dropouts, alarms) until the output is
+        stable, then ON. The tracker's finer states stay in the CSV and the tooltip."""
         tr = self.tracker
-        color = STATE_COLORS[tr.state]
-        self.state_chip.setText(tr.state.upper())
+        if not self._laser_is_on():
+            text, color = "OFF", STATE_COLORS[OFF]
+        elif tr.state == STABLE:
+            text, color = "ON", GREEN
+        else:
+            text, color = "SETTLING", AMBER
+        self.state_chip.setText(text)
         self.state_chip.setStyleSheet(f"background:{color}; color:white; font-weight:bold;"
                                       " border-radius:3px; padding:2px 8px;")
-        if tr.state == STABLE:
-            detail = ""     # time to stable is marked on the chart and logged
-        else:
-            detail = "; ".join(tr.reasons)
-            if tr.state in (RAMPING, SETTLING) and tr.output_since is not None:
-                detail = f"{fmt_duration(now - tr.output_since)} since output on · " + detail
-        self.state_detail.setText(detail)
-        self.state_detail.setVisible(bool(detail))     # no empty gap in the left column
+        detail = "; ".join(tr.reasons)
+        if text == "SETTLING" and tr.output_since is not None:
+            detail = f"{fmt_duration(now - tr.output_since)} since output on · " + detail
+        self.state_chip.setToolTip(detail or "Output stable "
+                                   "(Settings > Stability criteria)")
 
     def _load_criteria(self) -> StabilityCriteria:
         c = StabilityCriteria()
