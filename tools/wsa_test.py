@@ -1,0 +1,108 @@
+"""Bench experiment: read QSP as fast as the link allows to see whether QSP field 2 (the live
+waveguide target) stops moving whenever QSP shows (wsaoff). Kevin's OK (2026-12-14): laser on/off
+and power steps, output into a power sensor. Sends only reads plus LON / LOFF / SM P; leaves the
+power setpoint at 22 mW and always tries LOFF on the way out.
+
+    python tools/wsa_test.py [/dev/ttyUSB0] [hold_minutes]
+
+Writes logs/<time>_wsa_test.csv and a _serial.log trace.
+"""
+
+from __future__ import annotations
+
+import csv
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from fcd488_protocol import FCD488, LaserError, LinkError, SerialTransport, parse_gs  # noqa: E402
+
+PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyUSB0"
+HOLD_MIN = float(sys.argv[2]) if len(sys.argv) > 2 else 10
+LOGS = Path(__file__).resolve().parent.parent / "logs"
+LOGS.mkdir(exist_ok=True)
+stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+trace_file = open(LOGS / f"{stamp}_wsa_test_serial.log", "w", buffering=1)
+csv_file = open(LOGS / f"{stamp}_wsa_test.csv", "w", newline="", buffering=1)
+writer = csv.writer(csv_file)
+writer.writerow(["time", "t_s", "phase", "GP", *(f"qsp{i}" for i in range(1, 8)), "wsa", "winf"])
+
+t = SerialTransport(PORT, trace=lambda line: trace_file.write(
+    f"{datetime.now():%H:%M:%S.%f}"[:-3] + " " + line + "\n"))
+laser = FCD488(t)
+t0 = time.monotonic()
+phase = "start"
+
+
+def note(text: str) -> None:
+    print(f"{datetime.now():%H:%M:%S} {text}", flush=True)
+
+
+def fast_sample() -> tuple[float | None, list[str], str]:
+    try:
+        gp = laser._num("GP")
+    except (LaserError, LinkError, ValueError):
+        gp = None
+    raw = laser.raw("QSP")
+    nums, wsa, winf = [], "", ""
+    for part in raw.replace("\r", "").split("\n"):
+        part = part.strip().rstrip("#")
+        if part.startswith("(qsp)"):
+            nums = [x.strip() for x in part[5:].split(";")]
+        elif part.startswith("(wsa"):
+            wsa = part.strip("()")
+        elif part.startswith("(winf"):
+            winf = part.strip("()")
+    nums += [""] * (7 - len(nums))
+    writer.writerow([f"{datetime.now():%H:%M:%S.%f}"[:-4], f"{time.monotonic() - t0:.2f}", phase,
+                     gp, *nums[:7], wsa, winf])
+    return gp, nums, wsa
+
+
+def run_for(seconds: float) -> None:
+    end = time.monotonic() + seconds
+    last_note, last_wsa = 0.0, None
+    while time.monotonic() < end:
+        gp, nums, wsa = fast_sample()
+        now = time.monotonic()
+        if wsa != last_wsa or now - last_note > 30:
+            note(f"{phase:12s} P {gp} mW  q2 {nums[1]}  q7 {nums[6]}  {wsa}")
+            last_note, last_wsa = now, wsa
+
+
+def command(cmd: str) -> None:
+    note(f"> {cmd}  -> {laser.raw(cmd)!r}")
+
+
+def run_code() -> int | None:
+    gs = parse_gs(laser.raw("GS"))
+    return int(gs["run_code"]) if gs else None
+
+
+try:
+    laser.raw("SE OFF")
+    phase = "warmup"
+    command("LON")
+    deadline = time.monotonic() + 1200
+    while time.monotonic() < deadline and run_code() != 5:
+        run_for(3)
+    note(f"warm-up done, run code {run_code()}")
+
+    phase = "hold 22mW"
+    run_for(HOLD_MIN * 60)
+
+    for p in (15, 22, 18, 22, 10, 22):
+        phase = f"step {p}mW"
+        command(f"SM P {p}")
+        run_for(45)
+finally:
+    phase = "off"
+    try:
+        command("LOFF")
+        run_for(60)
+    finally:
+        note(f"power setpoint now {laser.raw('GPS')!r}; mode {laser.raw('GM')!r}")
+        t.close()
+        note(f"logs: {csv_file.name}")
