@@ -1,8 +1,9 @@
 """FCD488 Control - GUI for JDSU FCD488 / FCD488FC blue lasers over RS-232.
 
 Run:  python fcd488_control.py            (or "FCD488 Control.exe")
-      ... --selftest   runs the simulator for ~12 s, writes logs, exits
-Pick "Simulator" in the port list to try it without hardware.
+      ... --selftest   runs the built-in simulator for ~12 s, writes logs, exits
+      ... --simulator  adds "Simulator (no hardware)" to the port list, plus a
+                       Simulator menu (for development; hidden otherwise)
 Every connection writes a console log and a raw serial trace to the logs folder.
 """
 
@@ -40,6 +41,8 @@ import fcd488_protocol
 
 APP_NAME = "FCD488 Control"
 APP_VERSION = "1.0-beta (2026-10-03)"
+COMPANY = "Starlight Photonics"
+SUPPORT_EMAIL = "support@starlightphotonics.com"
 SIM_PORT = "Simulator"
 SLOW_POLL_S = 3.0
 MAX_POLL_FAILURES = 5
@@ -465,8 +468,9 @@ def port_sort_key(p) -> tuple:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, simulator: bool = False):
         super().__init__()
+        self.simulator = simulator   # --simulator / --selftest: offer the built-in simulator
         self.setWindowTitle(f"{APP_NAME}  {APP_VERSION}")
         # Fit small laptop screens (e.g. 1920x1080 at 150% scaling) instead of
         # running off the bottom of the screen.
@@ -541,6 +545,10 @@ class MainWindow(QMainWindow):
         open_logs.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir()))))
         settings_menu.addAction(open_logs)
+        help_menu = self.menuBar().addMenu("&Help")
+        about = QAction(f"About {APP_NAME}…", self)
+        about.triggered.connect(self._about)
+        help_menu.addAction(about)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._laser_off,
                   context=Qt.ShortcutContext.ApplicationShortcut)
 
@@ -747,10 +755,11 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(restart)
         self.sim_menu = menu
+        menu.menuAction().setVisible(self.simulator)
 
     # ---------------- connection ----------------
     def _refresh_ports(self) -> None:
-        current = self.port_combo.currentData() or self.settings.value("port", SIM_PORT)
+        current = self.port_combo.currentData() or self.settings.value("port", "")
         self.port_combo.clear()
         try:
             from serial.tools import list_ports
@@ -760,7 +769,10 @@ class MainWindow(QMainWindow):
                 self.port_combo.addItem(f"{p.device} – {p.description}", p.device)
         except ImportError:
             pass
-        self.port_combo.addItem("Simulator (no hardware)", SIM_PORT)
+        if self.simulator:
+            self.port_combo.addItem("Simulator (no hardware)", SIM_PORT)
+        if self.port_combo.count() == 0:
+            self.port_combo.addItem("No serial ports found: plug in the adapter, then ↻", None)
         idx = self.port_combo.findData(current)
         self.port_combo.setCurrentIndex(max(idx, 0))
 
@@ -772,6 +784,10 @@ class MainWindow(QMainWindow):
 
     def _connect(self) -> None:
         port = self.port_combo.currentData()
+        if not port:
+            QMessageBox.information(self, APP_NAME, "No serial port found. Plug in the "
+                                    "USB-serial adapter, then press ↻ next to the port list.")
+            return
         baud = self.baud_combo.currentData()
         self.settings.setValue("port", port)
         self.settings.setValue("baud", baud)
@@ -1269,6 +1285,25 @@ class MainWindow(QMainWindow):
         self.log_btn.blockSignals(False)
         self.log_btn.setText("Log to CSV…")
 
+    def _about(self) -> None:
+        from PySide6 import __version__ as pyside_version
+        QMessageBox.about(self, f"About {APP_NAME}", f"""
+            <h3>{APP_NAME}</h3>
+            <p>Version {APP_VERSION}</p>
+            <p>Control and live monitoring for JDSU / Lumentum FCD488 488&nbsp;nm lasers
+            over RS-232.</p>
+            <p>&copy; 2026 {COMPANY}. All rights reserved.<br>
+            Support: <a href="mailto:{SUPPORT_EMAIL}">{SUPPORT_EMAIL}</a></p>
+            <p><b>Laser safety:</b> the FCD488 is a Class 3B laser product. Follow your laser
+            safety procedures and wear suitable eye protection whenever it can emit.</p>
+            <p style="color:#5f6368">Not affiliated with or endorsed by JDSU or Lumentum.
+            Provided as is, without warranty.</p>
+            <p style="color:#5f6368">Developed by {COMPANY} with the help of Claude (Anthropic).<br>
+            Built with Python, Qt for Python (PySide6, LGPL&nbsp;v3), pyqtgraph (MIT),
+            pySerial (BSD) and NumPy (BSD).</p>
+            <p style="color:#5f6368">Python {platform.python_version()},
+            PySide6 {pyside_version}, {platform.system()} {platform.release()}</p>""")
+
     def _window_changed(self, name: str) -> None:
         self.chart.set_window(WINDOWS[name])
         self.settings.setValue("window", name)
@@ -1319,7 +1354,7 @@ def main() -> None:
     pg.setConfigOptions(antialias=True, background="w", foreground="#202124")
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    win = MainWindow()
+    win = MainWindow(simulator="--simulator" in sys.argv or "--selftest" in sys.argv)
     win.show()
     if "--selftest" in sys.argv:
         run_selftest(win, app)

@@ -13,8 +13,9 @@ python fcd488_control.py
 
 To get a standalone `FCD488 Control.exe`, run `build_exe.bat`. The output goes in `dist\`.
 
-Pick **Simulator (no hardware)** in the Port list to try the GUI without a laser.
-The **Simulator** menu can open the interlock, raise a base-plate alarm or restart warm-up.
+For development, `python fcd488_control.py --simulator` adds a **Simulator (no hardware)** port and a
+**Simulator** menu (interlock, base-plate alarm, restart warm-up). Users don't see either.
+**Help → About** shows the version, support contact and credits.
 
 ## Logs
 
