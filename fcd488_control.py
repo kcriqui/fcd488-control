@@ -883,15 +883,18 @@ class MainWindow(QMainWindow):
         interlock = "INTERLOCK" in self.alarms
         self.on_btn.setEnabled(self.is_connected and not interlock)
         self.on_btn.setToolTip("Interlock open (HD15 pins 1-3)" if interlock else "")
-        # Highlight the button that matches the laser; the other is greyed out.
+        # Highlight the button that matches the laser: solid colour with a heavy dark frame.
+        # The other keeps its colour, paler, so it still reads as available (Kevin).
         on = self.is_connected and self._laser_is_on()
-        for b, color, active in ((self.on_btn, GREEN, self.is_connected and on),
-                                 (self.off_btn, RED, self.is_connected and not on)):
+        for b, color, tint, active in ((self.on_btn, GREEN, "#ceead6", self.is_connected and on),
+                                       (self.off_btn, RED, "#fad2cf", self.is_connected and not on)):
             b.setStyleSheet(
                 f"QPushButton {{ background:{color}; color:white; font-weight:bold;"
-                f" border:3px solid #202124; border-radius:4px; }}" if active else
-                "QPushButton { background:#e8eaed; color:#5f6368; border:1px solid #dadce0;"
-                " border-radius:4px; } QPushButton:disabled { color:#9aa0a6; }")
+                f" border:4px solid #202124; border-radius:6px; }}" if active else
+                f"QPushButton {{ background:{tint}; color:{color}; font-weight:bold;"
+                f" border:2px solid {color}; border-radius:6px; }}"
+                f" QPushButton:hover {{ background:{color}; color:white; }}"
+                " QPushButton:disabled { background:#f1f3f4; color:#9aa0a6; border-color:#dadce0; }")
 
     # ---------------- worker callbacks ----------------
     def _on_sample(self, t: float, cur: float, pwr: float) -> None:
