@@ -60,8 +60,15 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
   `python3-dbus`, standard on Mint/Ubuntu), so `reboot` in a terminal is refused too; on Windows it
   uses the standard shutdown-block reason (not yet tested on Windows). If the system terminates the
   app anyway, it turns the laser off on the way out. A crash or power cut can't be caught.
-- **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures, alarms.
-- **Status** is read every 3 s: base plate, diode and waveguide temperatures (with setpoints),
+- **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures (including the
+  live waveguide setpoint), alarms, warnings, state and the raw `QUERY`, `GS` and `QSP` replies.
+- **Show waveguide temperature** adds a plot under the chart: the waveguide temperature and its live
+  setpoint. The live setpoint comes from `QSP` (query setpoints) field 2, converted with a bench fit
+  (°C ≈ 0.009994 × count + 8.958); unlike `GWTS` it shows the laser's warm-up search, the small change it
+  makes for each output power (≈ 0.02 °C per mW) and a 0.03 °C dither while stable. Diode and base-plate
+  temperatures aren't plotted; they're watched and warned about instead.
+- **Status** is read every 3 s: base plate, diode and waveguide temperatures (with setpoints; the
+  waveguide's is the live one from `QSP`),
   both TEC currents, interlock (open/closed, taken from `GET_ALARM`), alarms, operating hours and firmware.
 - **Laser panel:** the LASER ON and LASER OFF buttons, with the one that matches the laser highlighted,
   and a state; hover over it for details:
@@ -94,7 +101,8 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
   - *Power not in spec*: in power mode with emission on, power is more than ±3 % (min ±0.3 mW)
     off the setpoint for 5 s.
   - *Base plate running hot*: the base plate is at 40 °C or more (the laser's own limit is about 45 °C).
-  - *Diode / waveguide temperature off setpoint*: more than ±0.5 °C from the setpoint for 10 s.
+  - *Diode / waveguide temperature off setpoint*: more than ±0.5 °C from the setpoint for 10 s, from
+    60 s after LASER ON (the waveguide is compared with its live setpoint).
 - **Console.** Sends any raw command, e.g. `HELP` or the undocumented commands in `commands.txt`.
   `PWD` (service login) is blocked. **Capture QUERY** sends `QUERY` and prints it decoded per
   Table 10, labelled unverified.

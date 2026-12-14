@@ -121,6 +121,38 @@ def laser_ready(gs: dict | None) -> bool | None:
     return int(gs["run_code"]) != GS_WARMING_UP
 
 
+# QSP ("query setpoints"), decoded on the bench 2026-12-14 (laser 2):
+#   (qsp) ld_sp;wgp_target;raw3;pwr_full_scale;status;cur_sp;pwr_sp#  (wsaon|wsaoff)#  (winfoff)#
+# wgp_target is the waveguide TEC target as the laser moves it (warm-up search, per-power
+# feed-forward, a 0.03 °C dither while stable); GWTS only shows the stored value. Fitted against
+# GWT over 133 steady readings: °C = 0.009994 * count + 8.958 (residual sd 0.008 °C).
+# cur_sp is 4.096 counts/mA, pwr_sp 163.8 counts/mW. wsaoff: the waveguide target is slewing.
+QSP_FIELDS = ("ld_sp_raw", "wgp_target_raw", "raw3", "pwr_full_scale", "status",
+              "cur_sp_raw", "pwr_sp_raw")
+WGP_COUNTS_SLOPE_C, WGP_COUNTS_OFFSET_C = 0.009994, 8.958
+
+
+def parse_qsp(reply: str) -> dict | None:
+    """Parse a QSP reply, or None if it isn't one. Adds wgp_target_c (°C) and wsa (bool)."""
+    out: dict = {}
+    for part in reply.replace("\r", "\n").split("\n"):
+        part = part.strip().rstrip("#").strip()
+        if part.startswith("(qsp)"):
+            values = [v.strip() for v in part[5:].split(";")]
+            if len(values) != len(QSP_FIELDS):
+                return None
+            try:
+                out.update({k: int(v) for k, v in zip(QSP_FIELDS, values)})
+            except ValueError:
+                return None
+        elif part in ("(wsaon)", "(wsaoff)"):
+            out["wsa"] = part == "(wsaon)"
+    if "wgp_target_raw" not in out:
+        return None
+    out["wgp_target_c"] = round(WGP_COUNTS_SLOPE_C * out["wgp_target_raw"] + WGP_COUNTS_OFFSET_C, 2)
+    return out
+
+
 def parse_alarms(reply: str) -> list[str]:
     """GET_ALARM returns e.g. 'CUR; INTERLOCK'. Empty/NONE/OK means no alarms."""
     check_error(reply)
@@ -599,13 +631,15 @@ class FCD488:
             s["mode"], s["mode_value"] = None, None
         # Raw replies, logged (serial trace and CSV) to find which bits follow the rear LEDs
         # while the laser settles (top LED blinks red/green). Not decoded into the state yet.
-        for key, cmd in (("query_raw", "QUERY"), ("gs_raw", "GS")):
+        for key, cmd in (("query_raw", "QUERY"), ("gs_raw", "GS"), ("qsp_raw", "QSP")):
             try:
                 s[key] = self.t.transact(cmd)
             except (LaserError, LinkError):
                 s[key] = None
         s["gs"] = parse_gs(s["gs_raw"]) if s["gs_raw"] else None
         s["ready"] = laser_ready(s["gs"])
+        s["qsp"] = parse_qsp(s["qsp_raw"]) if s["qsp_raw"] else None
+        s["wgp_target"] = s["qsp"]["wgp_target_c"] if s["qsp"] else None
         return s
 
     # control
@@ -769,6 +803,15 @@ class SimulatedFCD488:
              0, 0, 0, self._run_code(ready), timer, 1, 0, 0, self.cur_lim, self.pwr_lim, phase]
         return ";".join(f"{v:.2f}" if isinstance(v, float) else str(v) for v in f)
 
+    def _qsp(self) -> str:
+        """QUERY SETPOINTS laid out like the real laser's reply (2026-12-14)."""
+        target = 31.06 - (0.021 * self._power() if self._current > 1 else 0.0)
+        wgp = round((target - WGP_COUNTS_OFFSET_C) / WGP_COUNTS_SLOPE_C)
+        status = 0x61 | (0x08 if self.on else 0) | (0x04 if self._current <= 1 else 0) \
+            | (0x02 if self.on and self.mode == "P" else 0)
+        return (f"(qsp) 1100;{wgp};3481;25;{status};{self.cur_sp * 4.096:.0f};"
+                f"{self.pwr_sp * 163.8:.0f}#\r\n(wsaon)#\r\n(winfoff)#")
+
     def _query(self) -> str:
         """Bits laid out per Table 10, with ok = 0 / bad = 1."""
         emitting = self._current > 1
@@ -904,6 +947,8 @@ class SimulatedFCD488:
                 return self._query()
             if cmd == "GS":
                 return self._gs()
+            if cmd == "QSP":
+                return self._qsp()
         except (IndexError, ValueError):
             return "SYNTAX"
         return "SYNTAX"

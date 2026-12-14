@@ -51,8 +51,6 @@ MAX_POLL_FAILURES = 5
 CURRENT_COLOR = "#e8710a"
 POWER_COLOR = "#1a73e8"
 WGP_COLOR = "#188038"       # temperature plot: waveguide (left axis)
-DIODE_COLOR = "#9334e6"     # diode (right axis)
-BASE_COLOR = "#80868b"      # base plate (right axis)
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}
 BASE_ALARM_SHUTDOWN_S = 120   # manual: base-plate alarm lasting > 2 min shuts the laser down
@@ -251,51 +249,32 @@ class LiveChart(QWidget):
         self.set_current_max(self.cur_max)
 
     def _build_temp_plot(self) -> None:
-        """Optional plot under the main one: waveguide temperature on the left axis,
-        diode and base plate on the right, with the setpoints dashed. Same time axis."""
+        """Optional plot under the main one: the waveguide temperature and its live setpoint
+        (QSP field 2, which follows the laser's warm-up search, power feed-forward and dither;
+        GWTS only shows the stored value). Diode and base plate are warned about, not plotted."""
         self.tt: list[float] = []
-        self.temps: dict[str, list[float]] = {k: [] for k in
-                                              ("wgp", "wgp_sp", "ld", "ld_sp", "base")}
+        self.temps: dict[str, list[float]] = {k: [] for k in ("wgp", "wgp_sp")}
         self.temp_plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
         p = self.temp_plot.getPlotItem()
         p.showGrid(x=True, y=True, alpha=0.25)
         p.setLabel("left", "Waveguide (°C)", color=WGP_COLOR)
-        p.setLabel("right", "Diode, base plate (°C)", color=DIODE_COLOR)
         p.setMouseEnabled(x=False, y=False)
         p.setMenuEnabled(False)
         p.hideButtons()
         p.setXLink(self.plot.getPlotItem())
-        self.vb3 = pg.ViewBox()
-        self.vb3.setMouseEnabled(x=False, y=False)
-        self.vb3.setMenuEnabled(False)
-        p.showAxis("right")
-        p.scene().addItem(self.vb3)
-        p.getAxis("right").linkToView(self.vb3)
-        self.vb3.setXLink(p)
-        p.vb.sigResized.connect(lambda: (self.vb3.setGeometry(p.vb.sceneBoundingRect()),
-                                         self.vb3.linkedViewChanged(p.vb, self.vb3.XAxis)))
-        legend = p.addLegend(offset=(10, 10))
-        dash = Qt.PenStyle.DashLine
+        p.addLegend(offset=(10, 10))
         self.temp_curves = {
             "wgp": p.plot(pen=pg.mkPen(WGP_COLOR, width=2), name="Waveguide", connect="finite"),
-            "wgp_sp": p.plot(pen=pg.mkPen(WGP_COLOR, width=1, style=dash),
-                             name="Waveguide setpoint", connect="finite"),
+            "wgp_sp": p.plot(pen=pg.mkPen(WGP_COLOR, width=1, style=Qt.PenStyle.DashLine),
+                             name="Waveguide setpoint (live)", connect="finite"),
         }
-        for key, color, width, style, name in (
-                ("ld", DIODE_COLOR, 2, Qt.PenStyle.SolidLine, "Diode"),
-                ("ld_sp", DIODE_COLOR, 1, dash, "Diode setpoint"),
-                ("base", BASE_COLOR, 2, Qt.PenStyle.SolidLine, "Base plate")):
-            curve = pg.PlotDataItem(pen=pg.mkPen(color, width=width, style=style), connect="finite")
-            self.vb3.addItem(curve)
-            legend.addItem(curve, name)
-            self.temp_curves[key] = curve
         self.temp_plot.hide()
 
     def set_temps_visible(self, on: bool) -> None:
         self.temp_plot.setVisible(on)
 
     def add_temps(self, t: float, values: dict) -> None:
-        """values: wgp, wgp_sp, ld, ld_sp, base in °C (None if not read)."""
+        """values: wgp, wgp_sp in °C (None if not read)."""
         self.tt.append(t)
         for key, series in self.temps.items():
             v = values.get(key)
@@ -695,9 +674,10 @@ class MainWindow(QMainWindow):
         self.log_btn.toggled.connect(self._log_toggled)
         png_btn = QPushButton("Save PNG…")
         png_btn.clicked.connect(self._save_png)
-        self.temps_check = QCheckBox("Show temperatures")
-        self.temps_check.setToolTip("Plot the diode, waveguide and base-plate temperatures "
-                                    "under the chart, on the same time axis")
+        self.temps_check = QCheckBox("Show waveguide temperature")
+        self.temps_check.setToolTip("Plot the waveguide temperature and its live setpoint under "
+                                    "the chart, on the same time axis. Diode and base-plate "
+                                    "temperatures are watched and warned about, not plotted.")
         self.temps_check.toggled.connect(self._temps_toggled)
         self.temps_check.setChecked(str(self.settings.value("show_temps", "false")).lower() == "true")
         row.addWidget(self.temps_check)
@@ -960,10 +940,10 @@ class MainWindow(QMainWindow):
                 datetime.fromtimestamp(t).isoformat(timespec="milliseconds"),
                 f"{cur:.1f}", f"{pwr:.3f}", self.info.mode,
                 self.info.pwr_setpoint if self.info.mode == "P" else self.info.cur_setpoint,
-                s.get("base_temp"), s.get("ld_temp"), s.get("wgp_temp"),
+                s.get("base_temp"), s.get("ld_temp"), s.get("wgp_temp"), s.get("wgp_target"),
                 " ".join(s.get("alarms", [])),
                 "; ".join(w.title for w in self.monitor.active),
-                self.display_state, s.get("query_raw"), s.get("gs_raw")])
+                self.display_state, s.get("query_raw"), s.get("gs_raw"), s.get("qsp_raw")])
 
     def _on_status(self, s: dict) -> None:
         self.last_status = s
@@ -971,9 +951,9 @@ class MainWindow(QMainWindow):
         for key in ("ld_temp_sp", "wgp_temp_sp"):     # the laser retunes these while running
             if s.get(key) is not None:
                 setattr(self.info, key, s[key])
-        self.chart.add_temps(time.time(), {
-            "wgp": s.get("wgp_temp"), "wgp_sp": self.info.wgp_temp_sp,
-            "ld": s.get("ld_temp"), "ld_sp": self.info.ld_temp_sp, "base": s.get("base_temp")})
+        # The live waveguide setpoint from QSP; the stored GWTS value if QSP isn't available.
+        wgp_sp = s.get("wgp_target") if s.get("wgp_target") is not None else self.info.wgp_temp_sp
+        self.chart.add_temps(time.time(), {"wgp": s.get("wgp_temp"), "wgp_sp": wgp_sp})
 
         def fmt(v, unit, digits=2):
             return "—" if v is None else f"{v:.{digits}f} {unit}"
@@ -981,7 +961,7 @@ class MainWindow(QMainWindow):
         lbl = self.status_labels
         lbl["base_temp"].setText(fmt(s["base_temp"], "°C", 1))
         lbl["ld_temp"].setText(f'{fmt(s["ld_temp"], "°C")}  (set {fmt(self.info.ld_temp_sp, "°C")})')
-        lbl["wgp_temp"].setText(f'{fmt(s["wgp_temp"], "°C")}  (set {fmt(self.info.wgp_temp_sp, "°C")})')
+        lbl["wgp_temp"].setText(f'{fmt(s["wgp_temp"], "°C")}  (set {fmt(wgp_sp, "°C")})')
         lbl["ld_tec"].setText(fmt(s["ld_tec"], "mA", 0) + ("  cooling" if (s["ld_tec"] or 0) < 0 else ""))
         lbl["wgp_tec"].setText(fmt(s["wgp_tec"], "mA", 0) + ("  cooling" if (s["wgp_tec"] or 0) < 0 else ""))
         self.alarms = s["alarms"]
@@ -1007,7 +987,7 @@ class MainWindow(QMainWindow):
             else f"color:{AMBER}; font-weight:bold"
             if base is not None and base >= HealthMonitor.BASE_WARN_C else "")
         self.monitor.update_status(time.monotonic(), s, self.info.ld_temp_sp,
-                                   self.info.wgp_temp_sp, laser_on=self._laser_is_on())
+                                   wgp_sp, laser_on=self._laser_is_on())
         self.tracker.update_status(s, self.info.ld_temp_sp, self.info.wgp_temp_sp)
         self._refresh_alerts()
         self._update_on_button()
@@ -1276,8 +1256,8 @@ class MainWindow(QMainWindow):
         self.csv_file = open(path, "w", newline="", buffering=1)
         self.csv_writer = csv.writer(self.csv_file)
         self.csv_writer.writerow(["timestamp", "current_mA", "power_mW", "mode", "setpoint",
-                                  "base_temp_C", "diode_temp_C", "wgp_temp_C", "alarms",
-                                  "warnings", "state", "query", "gs"])
+                                  "base_temp_C", "diode_temp_C", "wgp_temp_C", "wgp_setpoint_C",
+                                  "alarms", "warnings", "state", "query", "gs", "qsp"])
         self.log_btn.setText("Logging… (stop)")
         self._log(f"Logging to {path}", "info")
 

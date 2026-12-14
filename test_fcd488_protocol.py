@@ -4,7 +4,7 @@ import math
 import time
 import unittest
 
-from fcd488_protocol import (ALARM, FCD488, OFF, RAMPING, SETTLING, STABLE,
+from fcd488_protocol import (parse_qsp, ALARM, FCD488, OFF, RAMPING, SETTLING, STABLE,
                              HealthMonitor, LaserError, LinkError,
                              SimTransport, SimulatedFCD488, StabilityCriteria,
                              StabilityTracker, clean_reply, decode_query,
@@ -110,6 +110,30 @@ class ParseModeTests(unittest.TestCase):
         # Real FCD488 2026-12-14: off at power-up, then running.
         self.assertEqual(parse_mode("MODE: I 469.20 mA"), ("I", 469.2))
         self.assertEqual(parse_mode("MODE: P 22.00 mW"), ("P", 22.0))
+
+
+class QspTests(unittest.TestCase):
+    def test_bench_replies(self):
+        # Laser 2, 2026-12-14: steady at 22 mW, then a power step (target slewing).
+        r = parse_qsp("(qsp) 1100;3039;3481;25;107;1391;3603#\r\n(wsaon)#\r\n(winfoff)#")
+        self.assertEqual((r["status"], r["cur_sp_raw"], r["pwr_sp_raw"]), (107, 1391, 3603))
+        self.assertAlmostEqual(r["wgp_target_c"], 39.33, places=2)   # GWT read 39.33 then
+        self.assertTrue(r["wsa"])
+        r = parse_qsp("(qsp) 1100;3065;3481;25;107;1391;1638#\r\n(wsaoff)#\r\n(winfoff)#")
+        self.assertFalse(r["wsa"])
+        # At power-up the target is the stored GWTS value, 37.71 °C.
+        r = parse_qsp("(qsp) 1100;2876;3481;25;101;1391;3603#\r\n(wsaon)#\r\n(winfoff)#")
+        self.assertAlmostEqual(r["wgp_target_c"], 37.71, delta=0.02)
+
+    def test_not_qsp(self):
+        self.assertIsNone(parse_qsp("SYNTAX"))
+        self.assertIsNone(parse_qsp("(qsp) 1;2;3#"))
+
+    def test_status_reads_live_waveguide_target(self):
+        laser = FCD488(SimTransport(SimulatedFCD488(warmup_s=0)))
+        s = laser.status()
+        self.assertIsNotNone(s["qsp"])
+        self.assertAlmostEqual(s["wgp_target"], 31.06, delta=0.02)
 
 
 class GetStatusTests(unittest.TestCase):
