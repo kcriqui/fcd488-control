@@ -659,8 +659,9 @@ class MainWindow(QMainWindow):
         row.addWidget(QLabel("Window"))
         self.window_combo = QComboBox()
         self.window_combo.addItems(list(WINDOWS))
-        self.window_combo.currentTextChanged.connect(
-            lambda name: self.chart.set_window(WINDOWS[name]))
+        self.window_combo.currentTextChanged.connect(self._window_changed)
+        saved = str(self.settings.value("window", "1 min"))
+        self.window_combo.setCurrentText(saved if saved in WINDOWS else "1 min")
         row.addWidget(self.window_combo)
         row.addWidget(QLabel("Poll"))
         self.poll_combo = QComboBox()
@@ -1223,6 +1224,10 @@ class MainWindow(QMainWindow):
         self.log_btn.setChecked(False)
         self.log_btn.blockSignals(False)
         self.log_btn.setText("Log to CSV…")
+
+    def _window_changed(self, name: str) -> None:
+        self.chart.set_window(WINDOWS[name])
+        self.settings.setValue("window", name)
 
     def _temps_toggled(self, on: bool) -> None:
         self.chart.set_temps_visible(on)
