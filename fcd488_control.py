@@ -447,6 +447,14 @@ class CriteriaDialog(QDialog):
         return c
 
 
+class NoWheelDoubleSpinBox(QDoubleSpinBox):
+    """A spin box the mouse wheel can't change: scrolling the panel must never move a
+    laser setpoint. The wheel scrolls the panel instead."""
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
 def port_sort_key(p) -> tuple:
     """USB-serial adapters first, then other ports, each in natural order (COM2 before COM10)."""
     usb = p.vid is not None or "USB" in f"{p.device} {p.description} {p.hwid}".upper()
@@ -611,7 +619,7 @@ class MainWindow(QMainWindow):
         mode_row.addWidget(self.current_radio)
         f.addRow(mode_row)
         sp_row = QHBoxLayout()
-        self.setpoint_spin = QDoubleSpinBox()
+        self.setpoint_spin = NoWheelDoubleSpinBox()
         self.setpoint_spin.setDecimals(1)
         self.setpoint_spin.setKeyboardTracking(False)
         self.apply_btn = QPushButton("Apply")
@@ -682,7 +690,7 @@ class MainWindow(QMainWindow):
         self.log_btn.toggled.connect(self._log_toggled)
         png_btn = QPushButton("Save PNG…")
         png_btn.clicked.connect(self._save_png)
-        self.temps_check = QCheckBox("Temperatures")
+        self.temps_check = QCheckBox("Show temperatures")
         self.temps_check.setToolTip("Plot the diode, waveguide and base-plate temperatures "
                                     "under the chart, on the same time axis")
         self.temps_check.toggled.connect(self._temps_toggled)
