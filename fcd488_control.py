@@ -53,8 +53,8 @@ POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}
 BASE_ALARM_SHUTDOWN_S = 120   # manual: base-plate alarm lasting > 2 min shuts the laser down
 RED, AMBER, GREEN = "#c5221f", "#b06000", "#1e8e3e"
 STATE_COLORS = {OFF: "#5f6368", RAMPING: "#1a73e8", SETTLING: AMBER, STABLE: GREEN, ALARM: RED}
-DISPLAY_COLORS = {"OFF": "#5f6368", "WARMUP": "#1a73e8", "SETTLING": AMBER,
-                  "STABLE": GREEN, "FAULT": RED}
+DISPLAY_COLORS = {"OFF": "#5f6368", "WARMUP": "#1a73e8", "CURRENT": "#9334e6",
+                  "SETTLING": AMBER, "STABLE": GREEN, "FAULT": RED}
 
 
 # --------------------------------------------------------------------------
@@ -886,6 +886,14 @@ class MainWindow(QMainWindow):
             return self.emission
         return self.chart.cur[-1] > 1.0 if self.chart.cur else False
 
+    def _warming_up(self) -> bool:
+        """On, and the laser reports warm-up not done (without GS: no output yet)."""
+        if not self._laser_is_on():
+            return False
+        if self.laser_ready is None:
+            return self.tracker.state == OFF
+        return not self.laser_ready
+
     def _update_on_button(self) -> None:
         interlock = "INTERLOCK" in self.alarms
         self.on_btn.setEnabled(self.is_connected and not interlock)
@@ -908,8 +916,10 @@ class MainWindow(QMainWindow):
         self.cur_label.setText(f"{cur:.1f} mA")
         self.pwr_label.setText(f"{pwr:.2f} mW")
         self.chart.add(t, cur, pwr)
+        # No power warning during warm-up: the laser steps its own setpoint then (8, 18, 3 mW...)
         self.monitor.update_sample(time.monotonic(), pwr, self.info.mode,
-                                   self.info.pwr_setpoint, self.emission is True)
+                                   self.info.pwr_setpoint,
+                                   self.emission is True and not self._warming_up())
         self._refresh_alerts()
         before = self.tracker.state
         first_stable = self.tracker.time_to_stable is None
@@ -1030,6 +1040,8 @@ class MainWindow(QMainWindow):
     def _on_acked(self, action: str, payload) -> None:
         if action == "on":
             self.emission = True
+            if self.laser_ready is not None:
+                self.laser_ready = False   # warm-up starts now; the next GS read confirms it
         elif action == "off":
             self.emission = False
         elif action == "mode":
@@ -1072,9 +1084,10 @@ class MainWindow(QMainWindow):
         """States for the user (Kevin, 2026-12-14):
         FAULT     the laser reports an alarm (GET_ALARM)
         OFF       the laser is off
-        WARMUP    on, but the laser's own warm-up-done flag (GS field 15) isn't set yet:
-                  TEC warm-up and its stepped start-up (8 -> 18 -> 3 -> 22 mW, with dropouts).
-                  Without a GS reply, warm-up lasts until there is output.
+        WARMUP    on, and the laser reports it is warming up (GS field 15 = 0): TEC warm-up
+                  and its stepped start-up (8 -> 18 -> 3 -> 22 mW, with dropouts). Without a
+                  GS reply, warm-up lasts until there is output.
+        CURRENT   running in current mode (fixed diode current; power isn't regulated or checked)
         SETTLING  warmed up, but the power is outside this tool's limits
         STABLE    the power has been within limits for the hold time"""
         tr = self.tracker
@@ -1085,9 +1098,13 @@ class MainWindow(QMainWindow):
         elif not self._laser_is_on():
             text = "OFF"
             detail = "Laser off"
-        elif self.laser_ready is False or (self.laser_ready is None and tr.state == OFF):
+        elif self._warming_up():
             text = "WARMUP"
             detail = "The laser is running its warm-up and start-up sequence"
+        elif self.info.mode == "I":
+            text = "CURRENT"
+            detail = (f"Current mode, {self.info.cur_setpoint:g} mA: fixed diode current, "
+                      "output power not regulated")
         elif tr.state == STABLE:
             text = "STABLE"
             detail = "Output stable (Settings > Stability criteria)"

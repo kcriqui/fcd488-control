@@ -59,10 +59,12 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
 - **Laser panel:** the LASER ON and LASER OFF buttons, with the one that matches the laser highlighted,
   and a state; hover over it for details:
   - **OFF**: the laser is off.
-  - **WARMUP**: from LASER ON until the laser itself reports warm-up done (`GET_STATUS` field 15 = 5, when
-    the top rear LED stops blinking red/green). This covers the TEC warm-up and the laser's stepped
+  - **WARMUP**: from LASER ON until the laser itself reports warm-up done (`GET_STATUS` field 15 leaves 0,
+    exactly when the top rear LED stops blinking red/green). This covers the TEC warm-up and the laser's stepped
     start-up (8 → 18 → 3 → 22 mW with emission off between steps).
-  - **SETTLING**: warmed up, but the power is outside this tool's limits.
+  - **CURRENT**: running in current mode (fixed diode current). Power isn't regulated, so it isn't
+    checked against limits.
+  - **SETTLING**: warmed up in power mode, but the power is outside this tool's limits.
   - **STABLE**: the power has stayed within the limits for the hold time.
   - **FAULT**: the laser reports an alarm (`GET_ALARM`), e.g. the interlock is open.
   The CSV `state` column records the same state.

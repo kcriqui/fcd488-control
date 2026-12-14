@@ -93,9 +93,13 @@ def parse_mode(reply: str) -> tuple[str | None, float | None]:
 # FCD488 (2026-12-14). Unnamed fields aren't understood yet.
 GS_FIELDS = ("ld_temp_sp", "ld_temp", "wgp_temp_sp", "wgp_temp", "base_temp",
              "stage_pwr_sp", "power", "cur_sp", "current", "ld_tec", "wgp_tec",
-             "raw12", "raw13", "raw14", "ready_flag", "startup_timer", "raw17", "raw18",
+             "raw12", "raw13", "raw14", "run_code", "startup_timer", "raw17", "raw18",
              "raw19", "cur_limit", "pwr_limit", "phase")
-GS_READY = 5   # field 15 went 0 -> 5 when the top LED went solid green (unconfirmed to the second)
+# Field 15 is the laser's run state (bench 2026-12-14; QUERY item 10 carries the same code):
+#   0 warming up after LASER ON (and before the first LASER ON); went 0 -> 5 exactly when the
+#     top rear LED stopped blinking red/green (confirmed by Kevin)
+#   5 warmed up, power mode     2 running in current mode     1 stopped after LASER OFF
+GS_WARMING_UP, GS_POWER_MODE, GS_CURRENT_MODE, GS_STOPPED = 0, 5, 2, 1
 
 
 def parse_gs(reply: str) -> dict[str, float] | None:
@@ -110,10 +114,11 @@ def parse_gs(reply: str) -> dict[str, float] | None:
 
 
 def laser_ready(gs: dict | None) -> bool | None:
-    """The laser's own 'warm-up done' flag from GS (True/False), or None if unknown."""
+    """Whether the laser reports its warm-up done (True/False), or None if unknown.
+    Only run code 0 means warming up; current mode (2) counts as warmed up."""
     if gs is None:
         return None
-    return int(gs["ready_flag"]) == GS_READY
+    return int(gs["run_code"]) != GS_WARMING_UP
 
 
 def parse_alarms(reply: str) -> list[str]:
@@ -742,6 +747,13 @@ class SimulatedFCD488:
     def _at_current_limit(self) -> bool:
         return self.on and self.mode == "P" and self._current >= self.cur_lim - 0.5
 
+    def _run_code(self, ready: bool) -> int:
+        if self._emit_since is None:
+            return GS_WARMING_UP if self.on else GS_STOPPED
+        if self.mode == "I":
+            return GS_CURRENT_MODE
+        return GS_POWER_MODE if ready else GS_WARMING_UP
+
     def _gs(self) -> str:
         """GET_STATUS laid out like the real laser's 22 fields (2026-12-14). The ready flag
         (field 15) becomes 5 once the output has settled after LASER ON."""
@@ -754,7 +766,7 @@ class SimulatedFCD488:
              46.0 if self.base_temp_alarm else self.base_temp_c,
              self.pwr_sp, self._power(), self.cur_sp, self._measured_current(),
              -150 - 200 * load if self._current > 1 else 0.0, 305.0 if self.on else 0.0,
-             0, 0, 0, 5 if ready else 0, timer, 1, 0, 0, self.cur_lim, self.pwr_lim, phase]
+             0, 0, 0, self._run_code(ready), timer, 1, 0, 0, self.cur_lim, self.pwr_lim, phase]
         return ";".join(f"{v:.2f}" if isinstance(v, float) else str(v) for v in f)
 
     def _query(self) -> str:

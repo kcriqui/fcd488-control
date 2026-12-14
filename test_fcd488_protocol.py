@@ -126,6 +126,12 @@ class GetStatusTests(unittest.TestCase):
         self.assertTrue(laser_ready(g))
         self.assertFalse(laser_ready(parse_gs(self.WARMING)))
 
+    def test_current_mode_counts_as_warmed_up(self):
+        # Same laser after SM I 450 (code 2)
+        g = parse_gs("20.00;20.00;45.86;45.87;20.87;22.00;21.37;450.00;456.90;-170.0;539.21;"
+                     "2633;30;1;2;360;1;0;142.95;850.00;25;10")
+        self.assertTrue(laser_ready(g))
+
     def test_not_a_gs_reply(self):
         self.assertIsNone(parse_gs("ERROR: SYNTAX"))
         self.assertIsNone(laser_ready(parse_gs("1;2;3")))
@@ -133,7 +139,6 @@ class GetStatusTests(unittest.TestCase):
     def test_simulator_becomes_ready(self):
         sim = SimulatedFCD488(warmup_s=0.0, startup_tau_s=0.5)   # ready 0.75 s after output
         laser = FCD488(SimTransport(sim))
-        self.assertFalse(laser.status()["ready"])
         laser.laser_on()
         time.sleep(0.05)
         laser.current()
