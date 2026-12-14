@@ -205,13 +205,17 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(self.run_seq(tr, 0, 40, 20.0, current=falling), SETTLING)
         self.assertTrue(any("current drifting" in r for r in tr.reasons))
 
-    def test_temperature_and_noise_block_stable(self):
+    def test_temperatures_do_not_block_stable(self):
+        # Stable depends on the output only (Kevin, 2026-12-14).
         tr = StabilityTracker()
-        tr.update_status({"ld_temp": 20.0, "wgp_temp": 31.30, "alarms": []}, 20.0, 31.06)
-        self.assertEqual(self.run_seq(tr, 0, 40, 20.0), SETTLING)
+        tr.update_status({"ld_temp": 20.0, "wgp_temp": 45.86, "alarms": []}, 20.0, 44.24)
+        self.assertEqual(self.run_seq(tr, 0, 40, 20.0), STABLE)
+
+    def test_noise_blocks_stable(self):
+        tr = StabilityTracker()
         tr.update_status(self.TEMPS_OK, 20.0, 31.06)
         noisy = lambda t: 20.0 + (0.3 if int(t * 2) % 2 else -0.3)     # 1.5% RMS
-        self.assertEqual(self.run_seq(tr, 40.5, 80, noisy), SETTLING)
+        self.assertEqual(self.run_seq(tr, 0, 40, noisy), SETTLING)
         self.assertTrue(any("noise" in r for r in tr.reasons))
 
     def test_hysteresis_and_alarm(self):

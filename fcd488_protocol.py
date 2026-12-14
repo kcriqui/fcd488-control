@@ -231,7 +231,6 @@ class StabilityCriteria:
     window_s: float = 30.0              # all checks must hold over this long
     power_band_pct: float = 1.0         # every sample within ±this % of setpoint (power mode)
     power_noise_pct: float = 0.5        # RMS / mean over the window
-    temp_tol_c: float = 0.05            # diode and waveguide vs setpoint
     current_slope_ma_min: float = 0.0   # max |trend| of diode current; 0 = not checked
     min_output_mw: float = 0.5          # below this the laser counts as not emitting
     exit_factor: float = 2.0            # once stable, thresholds loosen by this factor
@@ -255,12 +254,12 @@ class StabilityTracker:
         self.hold_start: float | None = None     # data collection restarts after an alarm
         self.stable_since: float | None = None
         self.time_to_stable: float | None = None
-        self._temps: dict = {}
         self._alarms: list[str] = []
 
     def update_status(self, status: dict, ld_sp: float | None, wgp_sp: float | None) -> None:
-        self._temps = {"Diode": (status.get("ld_temp"), ld_sp),
-                       "Waveguide": (status.get("wgp_temp"), wgp_sp)}
+        # Only the alarms count. Temperatures are deliberately not part of Stable (Kevin,
+        # 2026-12-14): the laser is stable when its output is, and it retunes the waveguide
+        # setpoint itself while running.
         self._alarms = list(status.get("alarms", []))
 
     def update_sample(self, now: float, current: float, power: float,
@@ -302,9 +301,6 @@ class StabilityTracker:
         noise = 100 * rms / mean
         if noise > c.power_noise_pct * loosen:
             reasons.append(f"power noise {noise:.2f}% RMS (limit {c.power_noise_pct * loosen:g}%)")
-        for name, (value, sp) in self._temps.items():
-            if value is not None and sp is not None and abs(value - sp) > c.temp_tol_c * loosen:
-                reasons.append(f"{name.lower()} {value:.2f} °C vs set {sp:.2f} °C")
         if c.current_slope_ma_min > 0 and len(self.samples) >= 3:
             slope = self._current_slope_per_min()
             if abs(slope) > c.current_slope_ma_min * loosen:

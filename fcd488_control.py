@@ -45,6 +45,9 @@ SLOW_POLL_S = 3.0
 MAX_POLL_FAILURES = 5
 CURRENT_COLOR = "#e8710a"
 POWER_COLOR = "#1a73e8"
+WGP_COLOR = "#188038"       # temperature plot: waveguide (left axis)
+DIODE_COLOR = "#9334e6"     # diode (right axis)
+BASE_COLOR = "#80868b"      # base plate (right axis)
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}
 BASE_ALARM_SHUTDOWN_S = 120   # manual: base-plate alarm lasting > 2 min shuts the laser down
@@ -233,10 +236,65 @@ class LiveChart(QWidget):
 
         self.markers: list[pg.InfiniteLine] = []
 
+        self._build_temp_plot()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.plot)
+        layout.addWidget(self.plot, 3)
+        layout.addWidget(self.temp_plot, 2)
         self.set_current_max(self.cur_max)
+
+    def _build_temp_plot(self) -> None:
+        """Optional plot under the main one: waveguide temperature on the left axis,
+        diode and base plate on the right, with the setpoints dashed. Same time axis."""
+        self.tt: list[float] = []
+        self.temps: dict[str, list[float]] = {k: [] for k in
+                                              ("wgp", "wgp_sp", "ld", "ld_sp", "base")}
+        self.temp_plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
+        p = self.temp_plot.getPlotItem()
+        p.showGrid(x=True, y=True, alpha=0.25)
+        p.setLabel("left", "Waveguide (°C)", color=WGP_COLOR)
+        p.setLabel("right", "Diode, base plate (°C)", color=DIODE_COLOR)
+        p.setMouseEnabled(x=False, y=False)
+        p.setMenuEnabled(False)
+        p.hideButtons()
+        p.setXLink(self.plot.getPlotItem())
+        self.vb3 = pg.ViewBox()
+        self.vb3.setMouseEnabled(x=False, y=False)
+        self.vb3.setMenuEnabled(False)
+        p.showAxis("right")
+        p.scene().addItem(self.vb3)
+        p.getAxis("right").linkToView(self.vb3)
+        self.vb3.setXLink(p)
+        p.vb.sigResized.connect(lambda: (self.vb3.setGeometry(p.vb.sceneBoundingRect()),
+                                         self.vb3.linkedViewChanged(p.vb, self.vb3.XAxis)))
+        legend = p.addLegend(offset=(10, 10))
+        dash = Qt.PenStyle.DashLine
+        self.temp_curves = {
+            "wgp": p.plot(pen=pg.mkPen(WGP_COLOR, width=2), name="Waveguide", connect="finite"),
+            "wgp_sp": p.plot(pen=pg.mkPen(WGP_COLOR, width=1, style=dash),
+                             name="Waveguide setpoint", connect="finite"),
+        }
+        for key, color, width, style, name in (
+                ("ld", DIODE_COLOR, 2, Qt.PenStyle.SolidLine, "Diode"),
+                ("ld_sp", DIODE_COLOR, 1, dash, "Diode setpoint"),
+                ("base", BASE_COLOR, 2, Qt.PenStyle.SolidLine, "Base plate")):
+            curve = pg.PlotDataItem(pen=pg.mkPen(color, width=width, style=style), connect="finite")
+            self.vb3.addItem(curve)
+            legend.addItem(curve, name)
+            self.temp_curves[key] = curve
+        self.temp_plot.hide()
+
+    def set_temps_visible(self, on: bool) -> None:
+        self.temp_plot.setVisible(on)
+
+    def add_temps(self, t: float, values: dict) -> None:
+        """values: wgp, wgp_sp, ld, ld_sp, base in °C (None if not read)."""
+        self.tt.append(t)
+        for key, series in self.temps.items():
+            v = values.get(key)
+            series.append(np.nan if v is None else v)
+        if not self.paused:
+            self.redraw()
 
     def set_current_max(self, ma: float) -> None:
         """Fix the current axis at 0 up to the current limit rounded up to the next 100 mA
@@ -272,6 +330,9 @@ class LiveChart(QWidget):
         self.t.clear()
         self.cur.clear()
         self.pwr.clear()
+        self.tt.clear()
+        for series in self.temps.values():
+            series.clear()
         for m in self.markers:
             self.plot.getPlotItem().removeItem(m)
         self.markers.clear()
@@ -292,6 +353,9 @@ class LiveChart(QWidget):
         t = np.asarray(self.t)
         self.curve_cur.setData(t, np.asarray(self.cur))
         self.curve_pwr.setData(t, np.asarray(self.pwr))
+        tt = np.asarray(self.tt)
+        for key, curve in self.temp_curves.items():
+            curve.setData(tt, np.asarray(self.temps[key], dtype=float))
         if not self.t:
             return
         p1 = self.plot.getPlotItem()
@@ -329,7 +393,6 @@ class CriteriaDialog(QDialog):
         ("window_s", "Hold time", 5, 900, 5, 0, " s"),
         ("power_band_pct", "Power within setpoint ±", 0.1, 10, 0.1, 1, " %"),
         ("power_noise_pct", "Power noise below", 0.05, 5, 0.05, 2, " % RMS"),
-        ("temp_tol_c", "Temperatures within ±", 0.01, 2, 0.01, 2, " °C"),
         ("min_output_mw", "Output counts as on above", 0.05, 5, 0.05, 2, " mW"),
     )
 
@@ -622,6 +685,12 @@ class MainWindow(QMainWindow):
         self.log_btn.toggled.connect(self._log_toggled)
         png_btn = QPushButton("Save PNG…")
         png_btn.clicked.connect(self._save_png)
+        self.temps_check = QCheckBox("Temperatures")
+        self.temps_check.setToolTip("Plot the diode, waveguide and base-plate temperatures "
+                                    "under the chart, on the same time axis")
+        self.temps_check.toggled.connect(self._temps_toggled)
+        self.temps_check.setChecked(str(self.settings.value("show_temps", "false")).lower() == "true")
+        row.addWidget(self.temps_check)
         row.addStretch(1)
         for b in (self.pause_btn, clear_btn, self.log_btn, png_btn):
             row.addWidget(b)
@@ -861,6 +930,9 @@ class MainWindow(QMainWindow):
         for key in ("ld_temp_sp", "wgp_temp_sp"):     # the laser retunes these while running
             if s.get(key) is not None:
                 setattr(self.info, key, s[key])
+        self.chart.add_temps(time.time(), {
+            "wgp": s.get("wgp_temp"), "wgp_sp": self.info.wgp_temp_sp,
+            "ld": s.get("ld_temp"), "ld_sp": self.info.ld_temp_sp, "base": s.get("base_temp")})
 
         def fmt(v, unit, digits=2):
             return "—" if v is None else f"{v:.{digits}f} {unit}"
@@ -1157,11 +1229,15 @@ class MainWindow(QMainWindow):
         self.log_btn.blockSignals(False)
         self.log_btn.setText("Log to CSV…")
 
+    def _temps_toggled(self, on: bool) -> None:
+        self.chart.set_temps_visible(on)
+        self.settings.setValue("show_temps", "true" if on else "false")
+
     def _save_png(self) -> None:
         default = datetime.now().strftime("FCD488_chart_%Y%m%d_%H%M%S.png")
         path, _ = QFileDialog.getSaveFileName(self, "Save chart", default, "PNG images (*.png)")
         if path:
-            self.chart.plot.grab().save(path)
+            self.chart.grab().save(path)     # includes the temperature plot when shown
             self._log(f"Chart saved to {path}", "info")
 
     def _log(self, text: str, kind: str = "info") -> None:

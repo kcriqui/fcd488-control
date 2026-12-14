@@ -58,8 +58,8 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
 - **Startup / stability state** (Laser panel): **Off → Ramping → Settling → Stable**, or **Alarm**.
   It's worked out by this tool. The laser's own "in spec" bit in `QUERY` isn't verified yet.
   - *Stable* means that, for the whole hold time (default 30 s), power stays within ±1 % of the
-    setpoint, power noise is below 0.5 % RMS, the diode and waveguide temperatures are within
-    ±0.05 °C of their setpoints, and there are no alarms.
+    setpoint, power noise is below 0.5 % RMS, and there are no alarms. Temperatures don't count:
+    the laser retunes its waveguide setpoint while running, and stable output is what matters.
   - Once stable, the limits loosen ×2 so the indicator doesn't flicker. After an alarm clears,
     a fresh hold period is required.
   - Diode current is **not** checked by default, because it normally wanders while the power
