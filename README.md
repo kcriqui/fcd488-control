@@ -54,6 +54,12 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
   tooltip shows the limit.
 - **Live chart.** Diode current (left axis, mA) and output power (right axis, mW) on one time axis.
   The window can be 1 min, 10 min, 1 h or all data, and you can pause/resume, clear, and save a PNG.
+- **No shutdown with the laser on.** While the laser is on, the computer won't log out, shut down
+  or sleep: the shut-down dialog names FCD488 Control and the reason ("Laser is on: turn it off in
+  FCD488 Control first"). On Linux this uses the desktop session and logind (needs the system's
+  `python3-dbus`, standard on Mint/Ubuntu), so `reboot` in a terminal is refused too; on Windows it
+  uses the standard shutdown-block reason (not yet tested on Windows). If the system terminates the
+  app anyway, it turns the laser off on the way out. A crash or power cut can't be caught.
 - **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures, alarms.
 - **Status** is read every 3 s: base plate, diode and waveguide temperatures (with setpoints),
   both TEC currents, interlock (open/closed, taken from `GET_ALARM`), alarms, operating hours and firmware.
@@ -128,5 +134,6 @@ These were written from the manual and haven't been tested against a laser yet:
 
 - `fcd488_control.py`: the GUI (PySide6 + pyqtgraph).
 - `fcd488_protocol.py`: serial transport, reply parsing, the `FCD488` driver and the simulator.
+- `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
   It has no GUI dependencies.
 - `test_fcd488_protocol.py`: unit tests (`python test_fcd488_protocol.py`).

@@ -14,6 +14,7 @@ import math
 import platform
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -38,6 +39,7 @@ from fcd488_protocol import (BAUD_RATES, BLOCKED_COMMANDS, DEFAULT_BAUD, FCD488,
                              describe_alarm)
 from fcd488_protocol import ALARM, OFF, RAMPING, SETTLING, STABLE
 import fcd488_protocol
+from shutdown_guard import ShutdownGuard
 
 APP_NAME = "FCD488 Control"
 APP_VERSION = "1.0-beta (2026-10-03)"
@@ -492,6 +494,8 @@ class MainWindow(QMainWindow):
         self.history: list[str] = []
         self.history_pos = 0
         self._close_after_disconnect = False
+        self.shutdown_guard = ShutdownGuard(self, APP_NAME)
+        self.shutdown_guard.note.connect(lambda text: self._log(text, "info"))
         self.monitor = HealthMonitor()
         self.tracker = StabilityTracker(self._load_criteria())
         self.console_log: SessionLog | None = None
@@ -914,6 +918,8 @@ class MainWindow(QMainWindow):
         interlock = "INTERLOCK" in self.alarms
         self.on_btn.setEnabled(self.is_connected and not interlock)
         self.on_btn.setToolTip("Interlock open (HD15 pins 1-3)" if interlock else "")
+        # While the laser is on, the computer may not shut down, log out or sleep.
+        self.shutdown_guard.set_active(self.is_connected and self._laser_is_on())
         # Highlight the button that matches the laser: solid colour with a heavy dark frame.
         # The other keeps its colour, paler, so it still reads as available (Kevin).
         on = self.is_connected and self._laser_is_on()
@@ -1347,7 +1353,39 @@ class MainWindow(QMainWindow):
             event.ignore()  # close once the worker reports it has finished
             return
         self.settings.setValue("poll", self.poll_combo.currentText())
+        self.shutdown_guard.set_active(False)
         event.accept()
+
+    def on_session_end(self, manager) -> None:
+        """The desktop is logging out or shutting down (Qt commitDataRequest; on Windows
+        WM_QUERYENDSESSION). Refuse while the laser is on."""
+        if not self.shutdown_guard.active:
+            return
+        manager.cancel()
+        self._log("Shutdown or log-out refused: the laser is on. Turn it off first.", "warn")
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def terminate_safely(self) -> None:
+        """The system is terminating the app (SIGTERM/SIGHUP, e.g. a forced log-out):
+        turn the laser off on the way out instead of leaving it running unattended."""
+        self._log("Closed by the system: turning the laser off", "warn")
+        if self.worker:
+            self._disconnect(turn_off=True)
+            self._close_after_disconnect = True
+        else:
+            self.close()
+        QTimer.singleShot(5000, QApplication.quit)   # don't hang if the laser doesn't answer
+
+
+def install_session_handlers(app: QApplication, win: MainWindow) -> None:
+    """Refuse log-out/shutdown while the laser is on; turn it off if the system kills us."""
+    app.commitDataRequest.connect(win.on_session_end)
+    for sig in ("SIGTERM", "SIGHUP"):           # SIGHUP doesn't exist on Windows
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig),
+                          lambda *_: QTimer.singleShot(0, win.terminate_safely))
 
 
 def main() -> None:
@@ -1356,6 +1394,7 @@ def main() -> None:
     app.setApplicationName(APP_NAME)
     win = MainWindow(simulator="--simulator" in sys.argv or "--selftest" in sys.argv)
     win.show()
+    install_session_handlers(app, win)
     if "--selftest" in sys.argv:
         run_selftest(win, app)
     sys.exit(app.exec())
