@@ -1,0 +1,139 @@
+"""Bench experiment: log the QSP reply alongside the normal readbacks while the laser is
+switched on, stepped through power and current setpoints and switched off, to work out what
+QSP's seven numbers are. Kevin's OK (2026-12-14): laser on/off and mode changes, output into a
+power sensor. Sends only reads plus LON / LOFF / SM; restores the stored setpoints at the end
+and always tries LOFF on the way out.
+
+    python tools/qsp_experiment.py [/dev/ttyUSB0]
+
+Writes logs/<time>_qsp_experiment.csv and a _serial.log trace.
+"""
+
+from __future__ import annotations
+
+import csv
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from fcd488_protocol import (FCD488, LaserError, LinkError, SerialTransport,  # noqa: E402
+                             parse_gs, parse_mode)
+
+PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyUSB0"
+LOGS = Path(__file__).resolve().parent.parent / "logs"
+LOGS.mkdir(exist_ok=True)
+stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+trace_file = open(LOGS / f"{stamp}_qsp_experiment_serial.log", "w", buffering=1)
+csv_file = open(LOGS / f"{stamp}_qsp_experiment.csv", "w", newline="", buffering=1)
+
+READS = ("GP", "GC", "GPS", "GCS", "GLT", "GLTS", "GWT", "GWTS", "GBT", "GLTC", "GWTC")
+writer = csv.writer(csv_file)
+writer.writerow(["time", "t_s", "phase", "run_code", "mode", "mode_value", *READS,
+                 *(f"qsp{i}" for i in range(1, 8)), "qsp_tags", "qsp_raw"])
+
+t = SerialTransport(PORT, trace=lambda line: trace_file.write(
+    f"{datetime.now():%H:%M:%S.%f}"[:-3] + " " + line + "\n"))
+laser = FCD488(t)
+t0 = time.monotonic()
+phase = "start"
+
+
+def note(text: str) -> None:
+    print(f"{datetime.now():%H:%M:%S} {text}", flush=True)
+
+
+def num(cmd: str):
+    try:
+        return laser._num(cmd)
+    except (LaserError, LinkError, ValueError):
+        return None
+
+
+def sample() -> dict:
+    row = {"phase": phase}
+    gs = parse_gs(laser.raw("GS"))
+    row["run_code"] = int(gs["run_code"]) if gs else None
+    row["mode"], row["mode_value"] = parse_mode(laser.raw("GM"))
+    for cmd in READS:
+        row[cmd] = num(cmd)
+    raw = laser.raw("QSP")
+    nums, tags = [], []
+    for part in raw.replace("\r", "").split("\n"):
+        part = part.strip().rstrip("#")
+        if part.startswith("(qsp)"):
+            nums = [x.strip() for x in part[5:].split(";")]
+        elif part:
+            tags.append(part)
+    nums += [""] * (7 - len(nums))
+    writer.writerow([f"{datetime.now():%H:%M:%S}", f"{time.monotonic() - t0:.1f}", phase,
+                     row["run_code"], row["mode"], row["mode_value"],
+                     *(row[c] for c in READS), *nums[:7], " ".join(tags), raw])
+    row["qsp"] = nums[:7]
+    row["tags"] = tags
+    return row
+
+
+def log_for(seconds: float, every: float = 3.0) -> dict:
+    end = time.monotonic() + seconds
+    row = {}
+    while time.monotonic() < end:
+        row = sample()
+        note(f"{phase:14s} run {row['run_code']} {row['mode']} P {row['GP']} mW "
+             f"I {row['GC']} mA  QSP {';'.join(row['qsp'])} {' '.join(row['tags'])}")
+        time.sleep(every)
+    return row
+
+
+def command(cmd: str) -> None:
+    reply = laser.raw(cmd)
+    note(f"> {cmd}  -> {reply!r}")
+
+
+try:
+    laser.raw("SE OFF")
+    pwr_sp, cur_sp = num("GPS"), num("GCS")
+    note(f"stored setpoints: {pwr_sp} mW, {cur_sp} mA")
+
+    phase = "off"
+    log_for(30)
+
+    phase = "warmup"
+    command("LON")
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        if log_for(3)["run_code"] == 5:
+            break
+    phase = "stable 22mW"
+    row22 = log_for(60)
+
+    for p in (15, 10, 22):
+        phase = f"P {p} mW"
+        command(f"SM P {p}")
+        last = log_for(60)
+        if p == 15:
+            i15 = last["GC"]
+    i22 = row22["GC"] or last["GC"]
+
+    # Current mode only at currents the laser itself used for 15 and 22 mW.
+    for i in (i15, i22):
+        if i:
+            phase = f"I {i:.0f} mA"
+            command(f"SM I {i:.1f}")
+            log_for(60)
+
+    phase = "restore"
+    if cur_sp:
+        command(f"SM I {cur_sp:g}")
+    command(f"SM P {pwr_sp or 22:g}")
+    log_for(30)
+finally:
+    phase = "off after"
+    try:
+        command("LOFF")
+        log_for(60)
+    finally:
+        note(f"stored setpoints now: {num('GPS')} mW, {num('GCS')} mA; mode {laser.raw('GM')!r}")
+        t.close()
+        note(f"logs: {csv_file.name}")
