@@ -545,14 +545,23 @@ class FCD488:
     # slow readbacks
     def status(self) -> dict:
         s = {}
+        # The setpoints are re-read too: GWTS went from 44.24 °C (off) to 45.86 °C (running)
+        # on the bench 2026-12-14, so the laser tunes the waveguide setpoint itself.
         for key, cmd in (("base_temp", "GBT"), ("ld_temp", "GLT"),
                          ("wgp_temp", "GWT"), ("ld_tec", "GLTC"),
-                         ("wgp_tec", "GWTC")):
+                         ("wgp_tec", "GWTC"), ("ld_temp_sp", "GLTS"),
+                         ("wgp_temp_sp", "GWTS")):
             try:
                 s[key] = self._num(cmd)
             except (LaserError, LinkError):
                 s[key] = None
         s["alarms"] = parse_alarms(self.t.transact("GA"))
+        # Bench 2026-12-14: GM says "MODE: I 469.20 mA" while the laser is off but
+        # "MODE: P 22.00 mW" once it is running, so the mode is re-read with the status.
+        try:
+            s["mode"], s["mode_value"] = parse_mode(self.t.transact("GM"))
+        except (LaserError, LinkError):
+            s["mode"], s["mode_value"] = None, None
         return s
 
     # control

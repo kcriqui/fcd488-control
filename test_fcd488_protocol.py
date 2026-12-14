@@ -105,6 +105,13 @@ class AlarmTests(unittest.TestCase):
         self.assertIn("Undocumented", describe_alarm("WGP_TEMP_HI").title)
 
 
+class ParseModeTests(unittest.TestCase):
+    def test_bench_replies(self):
+        # Real FCD488 2026-12-14: off at power-up, then running.
+        self.assertEqual(parse_mode("MODE: I 469.20 mA"), ("I", 469.2))
+        self.assertEqual(parse_mode("MODE: P 22.00 mW"), ("P", 22.0))
+
+
 class HealthMonitorTests(unittest.TestCase):
     def test_power_warning_needs_persistence(self):
         m = HealthMonitor()

@@ -764,8 +764,9 @@ class MainWindow(QMainWindow):
         self.chart.set_current_max(info.cur_limit)
         self._log(f"Firmware {info.version}; limits {info.cur_limit:g} mA / "
                   f"{info.pwr_limit:g} mW; mode {info.mode}", "info")
-        # Show the laser's actual mode and setpoints.
-        (self.power_radio if info.mode == "P" else self.current_radio).setChecked(True)
+        # The controls default to power mode: users rarely want current mode, and GM reports
+        # current mode while the laser is off even when it then runs in power mode.
+        self.power_radio.setChecked(True)
         self._mode_radio_changed()
         self._show_active_mode()
 
@@ -856,6 +857,10 @@ class MainWindow(QMainWindow):
 
     def _on_status(self, s: dict) -> None:
         self.last_status = s
+        self._update_mode(s.get("mode"), s.get("mode_value"))
+        for key in ("ld_temp_sp", "wgp_temp_sp"):     # the laser retunes these while running
+            if s.get(key) is not None:
+                setattr(self.info, key, s[key])
 
         def fmt(v, unit, digits=2):
             return "—" if v is None else f"{v:.{digits}f} {unit}"
@@ -1010,6 +1015,24 @@ class MainWindow(QMainWindow):
             for name, value in vars(self.tracker.criteria).items():
                 self.settings.setValue(f"stability/{name}", value)
             self._log("Stability criteria updated", "info")
+
+    def _update_mode(self, mode: str | None, value: float | None) -> None:
+        """Track the mode the laser reports (it changes from I to P when the laser starts)."""
+        i = self.info
+        if mode is None:
+            return
+        old = (i.mode, i.pwr_setpoint if i.mode == "P" else i.cur_setpoint)
+        i.mode = mode
+        if value is not None:
+            if mode == "P":
+                i.pwr_setpoint = value
+            else:
+                i.cur_setpoint = value
+        new = (i.mode, i.pwr_setpoint if i.mode == "P" else i.cur_setpoint)
+        if new != old:
+            self._show_active_mode()
+            self._log(f"Laser reports {'power' if mode == 'P' else 'current'} mode, "
+                      f"{new[1]:g} {'mW' if mode == 'P' else 'mA'}", "info")
 
     def _show_active_mode(self) -> None:
         i = self.info
