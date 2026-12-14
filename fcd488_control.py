@@ -605,7 +605,7 @@ class MainWindow(QMainWindow):
         col.addWidget(g)
 
         # Mode and setpoint
-        g = QGroupBox("Mode and setpoint")
+        g = QGroupBox()    # untitled: mode and setpoint
         f = QFormLayout(g)
         mode_row = QHBoxLayout()
         self.power_radio = QRadioButton("Power (constant power)")
@@ -631,7 +631,7 @@ class MainWindow(QMainWindow):
         col.addWidget(g)
 
         # Readouts
-        g = QGroupBox("Readouts")
+        g = QGroupBox()    # untitled: readouts
         f = QFormLayout(g)
         self.cur_label = big_label()
         self.cur_label.setStyleSheet(f"color:{CURRENT_COLOR}")
@@ -642,7 +642,7 @@ class MainWindow(QMainWindow):
         col.addWidget(g)
 
         # Status
-        g = QGroupBox("Status")
+        g = QGroupBox()    # untitled: status
         f = QFormLayout(g)
         self.status_labels = {}
         for key, title in (("base_temp", "Base plate"), ("ld_temp", "Diode temp"),
@@ -884,6 +884,7 @@ class MainWindow(QMainWindow):
             self.state_chip.setText("—")
             self.state_chip.setStyleSheet("")
             self.state_detail.setText("")
+            self.state_detail.hide()
         self._update_on_button()
 
     def _laser_is_on(self) -> bool:
@@ -1064,15 +1065,13 @@ class MainWindow(QMainWindow):
         self.state_chip.setStyleSheet(f"background:{color}; color:white; font-weight:bold;"
                                       " border-radius:3px; padding:2px 8px;")
         if tr.state == STABLE:
-            since = datetime.fromtimestamp(tr.stable_since).strftime("%H:%M:%S")
-            detail = f"Stable since {since}"
-            if tr.time_to_stable is not None:
-                detail += f" · reached {fmt_duration(tr.time_to_stable)} after output came on"
+            detail = ""     # time to stable is marked on the chart and logged
         else:
             detail = "; ".join(tr.reasons)
             if tr.state in (RAMPING, SETTLING) and tr.output_since is not None:
                 detail = f"{fmt_duration(now - tr.output_since)} since output on · " + detail
         self.state_detail.setText(detail)
+        self.state_detail.setVisible(bool(detail))     # no empty gap in the left column
 
     def _load_criteria(self) -> StabilityCriteria:
         c = StabilityCriteria()
