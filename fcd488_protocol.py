@@ -89,6 +89,33 @@ def parse_mode(reply: str) -> tuple[str | None, float | None]:
     return mode, (float(m.group()) if m else None)
 
 
+# GET_STATUS (GS): 22 ';'-separated fields, decoded from a logged cold start on a real
+# FCD488 (2026-12-14). Unnamed fields aren't understood yet.
+GS_FIELDS = ("ld_temp_sp", "ld_temp", "wgp_temp_sp", "wgp_temp", "base_temp",
+             "stage_pwr_sp", "power", "cur_sp", "current", "ld_tec", "wgp_tec",
+             "raw12", "raw13", "raw14", "ready_flag", "startup_timer", "raw17", "raw18",
+             "raw19", "cur_limit", "pwr_limit", "phase")
+GS_READY = 5   # field 15 went 0 -> 5 when the top LED went solid green (unconfirmed to the second)
+
+
+def parse_gs(reply: str) -> dict[str, float] | None:
+    """Parse a GS reply into named fields, or None if it isn't one."""
+    parts = reply.strip().split(";")
+    if len(parts) != len(GS_FIELDS):
+        return None
+    try:
+        return {name: float(v) for name, v in zip(GS_FIELDS, parts)}
+    except ValueError:
+        return None
+
+
+def laser_ready(gs: dict | None) -> bool | None:
+    """The laser's own 'warm-up done' flag from GS (True/False), or None if unknown."""
+    if gs is None:
+        return None
+    return int(gs["ready_flag"]) == GS_READY
+
+
 def parse_alarms(reply: str) -> list[str]:
     """GET_ALARM returns e.g. 'CUR; INTERLOCK'. Empty/NONE/OK means no alarms."""
     check_error(reply)
@@ -572,6 +599,8 @@ class FCD488:
                 s[key] = self.t.transact(cmd)
             except (LaserError, LinkError):
                 s[key] = None
+        s["gs"] = parse_gs(s["gs_raw"]) if s["gs_raw"] else None
+        s["ready"] = laser_ready(s["gs"])
         return s
 
     # control
@@ -713,6 +742,21 @@ class SimulatedFCD488:
     def _at_current_limit(self) -> bool:
         return self.on and self.mode == "P" and self._current >= self.cur_lim - 0.5
 
+    def _gs(self) -> str:
+        """GET_STATUS laid out like the real laser's 22 fields (2026-12-14). The ready flag
+        (field 15) becomes 5 once the output has settled after LASER ON."""
+        since = None if self._emit_since is None else time.monotonic() - self._emit_since
+        ready = since is not None and since >= 1.5 * self.startup_tau_s
+        timer = 360 if ready else (0 if since is None else int(since / 2))
+        phase = 8 if not self.on else (10 if ready else 11)
+        load = self._current / 550.0
+        f = [20.0, 20.0, 31.06, self._wgp_temp(),
+             46.0 if self.base_temp_alarm else self.base_temp_c,
+             self.pwr_sp, self._power(), self.cur_sp, self._measured_current(),
+             -150 - 200 * load if self._current > 1 else 0.0, 305.0 if self.on else 0.0,
+             0, 0, 0, 5 if ready else 0, timer, 1, 0, 0, self.cur_lim, self.pwr_lim, phase]
+        return ";".join(f"{v:.2f}" if isinstance(v, float) else str(v) for v in f)
+
     def _query(self) -> str:
         """Bits laid out per Table 10, with ok = 0 / bad = 1."""
         emitting = self._current > 1
@@ -846,6 +890,8 @@ class SimulatedFCD488:
                                    if k != "?")
             if cmd == "QUERY":
                 return self._query()
+            if cmd == "GS":
+                return self._gs()
         except (IndexError, ValueError):
             return "SYNTAX"
         return "SYNTAX"

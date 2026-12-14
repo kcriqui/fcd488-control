@@ -8,7 +8,7 @@ from fcd488_protocol import (ALARM, FCD488, OFF, RAMPING, SETTLING, STABLE,
                              HealthMonitor, LaserError, LinkError,
                              SimTransport, SimulatedFCD488, StabilityCriteria,
                              StabilityTracker, clean_reply, decode_query,
-                             describe_alarm, parse_alarms, parse_mode,
+                             describe_alarm, laser_ready, parse_alarms, parse_gs, parse_mode,
                              parse_number)
 
 
@@ -110,6 +110,36 @@ class ParseModeTests(unittest.TestCase):
         # Real FCD488 2026-12-14: off at power-up, then running.
         self.assertEqual(parse_mode("MODE: I 469.20 mA"), ("I", 469.2))
         self.assertEqual(parse_mode("MODE: P 22.00 mW"), ("P", 22.0))
+
+
+class GetStatusTests(unittest.TestCase):
+    # Real FCD488 replies, cold start 2026-12-14
+    WARMING = ("20.00;18.45;44.24;27.75;20.34;22.00;0.00;469.20;0.00;76.19;990.51;1074;0;1;0;"
+               "1;1;0;0.00;850.00;25;11")
+    READY = ("20.00;20.03;45.86;45.85;20.87;22.00;22.00;469.20;477.17;-164.11;539.21;2633;30;1;"
+             "5;360;1;0;142.95;850.00;25;10")
+
+    def test_parse_bench_replies(self):
+        g = parse_gs(self.READY)
+        self.assertEqual(g["wgp_temp_sp"], 45.86)
+        self.assertEqual(g["power"], 22.0)
+        self.assertTrue(laser_ready(g))
+        self.assertFalse(laser_ready(parse_gs(self.WARMING)))
+
+    def test_not_a_gs_reply(self):
+        self.assertIsNone(parse_gs("ERROR: SYNTAX"))
+        self.assertIsNone(laser_ready(parse_gs("1;2;3")))
+
+    def test_simulator_becomes_ready(self):
+        sim = SimulatedFCD488(warmup_s=0.0, startup_tau_s=0.5)   # ready 0.75 s after output
+        laser = FCD488(SimTransport(sim))
+        self.assertFalse(laser.status()["ready"])
+        laser.laser_on()
+        time.sleep(0.05)
+        laser.current()
+        self.assertFalse(laser.status()["ready"])               # a status read takes ~0.15 s
+        time.sleep(0.8)
+        self.assertTrue(laser.status()["ready"])
 
 
 class HealthMonitorTests(unittest.TestCase):

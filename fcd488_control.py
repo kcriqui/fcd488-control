@@ -53,6 +53,8 @@ POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}
 BASE_ALARM_SHUTDOWN_S = 120   # manual: base-plate alarm lasting > 2 min shuts the laser down
 RED, AMBER, GREEN = "#c5221f", "#b06000", "#1e8e3e"
 STATE_COLORS = {OFF: "#5f6368", RAMPING: "#1a73e8", SETTLING: AMBER, STABLE: GREEN, ALARM: RED}
+DISPLAY_COLORS = {"OFF": "#5f6368", "WARMUP": "#1a73e8", "SETTLING": AMBER,
+                  "STABLE": GREEN, "FAULT": RED}
 
 
 # --------------------------------------------------------------------------
@@ -479,6 +481,8 @@ class MainWindow(QMainWindow):
         self.alarms: list[str] = []
         self.last_status: dict = {}
         self.emission: bool | None = None
+        self.laser_ready: bool | None = None   # the laser's own warm-up-done flag (GS)
+        self.display_state = "OFF"
         self.csv_file = None
         self.csv_writer = None
         self.history: list[str] = []
@@ -863,6 +867,8 @@ class MainWindow(QMainWindow):
         if not on:
             self.emission = None
             self.alarms = []
+            self.laser_ready = None
+            self.display_state = "OFF"
             self.status_labels["interlock"].setText("—")
             self.status_labels["interlock"].setStyleSheet("")
             self.monitor.reset()
@@ -925,7 +931,7 @@ class MainWindow(QMainWindow):
                 s.get("base_temp"), s.get("ld_temp"), s.get("wgp_temp"),
                 " ".join(s.get("alarms", [])),
                 "; ".join(w.title for w in self.monitor.active),
-                self.tracker.state, s.get("query_raw"), s.get("gs_raw")])
+                self.display_state, s.get("query_raw"), s.get("gs_raw")])
 
     def _on_status(self, s: dict) -> None:
         self.last_status = s
@@ -947,6 +953,11 @@ class MainWindow(QMainWindow):
         lbl["ld_tec"].setText(fmt(s["ld_tec"], "mA", 0) + ("  cooling" if (s["ld_tec"] or 0) < 0 else ""))
         lbl["wgp_tec"].setText(fmt(s["wgp_tec"], "mA", 0) + ("  cooling" if (s["wgp_tec"] or 0) < 0 else ""))
         self.alarms = s["alarms"]
+        ready = s.get("ready")
+        if ready is not None and ready != self.laser_ready and self._laser_is_on():
+            self._log("Laser reports warm-up done" if ready else
+                      "Laser reports it is warming up", "info")
+        self.laser_ready = ready
         if "INTERLOCK" in self.alarms:
             lbl["interlock"].setText("OPEN  (HD15 pins 1-3)")
             lbl["interlock"].setStyleSheet("color:#c5221f; font-weight:bold")
@@ -968,6 +979,8 @@ class MainWindow(QMainWindow):
         self.tracker.update_status(s, self.info.ld_temp_sp, self.info.wgp_temp_sp)
         self._refresh_alerts()
         self._update_on_button()
+        if self.is_connected:
+            self._show_state(time.time())
 
     def _refresh_alerts(self) -> None:
         """Alarms/Warnings rows and the banner. Also ticks the base-plate countdown."""
@@ -1056,24 +1069,38 @@ class MainWindow(QMainWindow):
         self.console_log = self.serial_log = None
 
     def _show_state(self, now: float) -> None:
-        """Three states for the user (Kevin, 2026-12-14): OFF while the laser is off,
-        SETTLING from LASER ON (TEC warm-up, ramp, dropouts, alarms) until the output is
-        stable, then ON. The tracker's finer states stay in the CSV and the tooltip."""
+        """States for the user (Kevin, 2026-12-14):
+        FAULT     the laser reports an alarm (GET_ALARM)
+        OFF       the laser is off
+        WARMUP    on, but the laser's own warm-up-done flag (GS field 15) isn't set yet:
+                  TEC warm-up and its stepped start-up (8 -> 18 -> 3 -> 22 mW, with dropouts).
+                  Without a GS reply, warm-up lasts until there is output.
+        SETTLING  warmed up, but the power is outside this tool's limits
+        STABLE    the power has been within limits for the hold time"""
         tr = self.tracker
-        if not self._laser_is_on():
-            text, color = "OFF", STATE_COLORS[OFF]
+        detail = "; ".join(tr.reasons)
+        if self.alarms:
+            text = "FAULT"
+            detail = "Alarm: " + ", ".join(describe_alarm(a).title for a in self.alarms)
+        elif not self._laser_is_on():
+            text = "OFF"
+            detail = "Laser off"
+        elif self.laser_ready is False or (self.laser_ready is None and tr.state == OFF):
+            text = "WARMUP"
+            detail = "The laser is running its warm-up and start-up sequence"
         elif tr.state == STABLE:
-            text, color = "ON", GREEN
+            text = "STABLE"
+            detail = "Output stable (Settings > Stability criteria)"
         else:
-            text, color = "SETTLING", AMBER
+            text = "SETTLING"
+            if tr.output_since is not None:
+                detail = f"{fmt_duration(now - tr.output_since)} since output on · " + detail
+        color = DISPLAY_COLORS[text]
+        self.display_state = text
         self.state_chip.setText(text)
         self.state_chip.setStyleSheet(f"background:{color}; color:white; font-weight:bold;"
                                       " border-radius:3px; padding:2px 8px;")
-        detail = "; ".join(tr.reasons)
-        if text == "SETTLING" and tr.output_since is not None:
-            detail = f"{fmt_duration(now - tr.output_since)} since output on · " + detail
-        self.state_chip.setToolTip(detail or "Output stable "
-                                   "(Settings > Stability criteria)")
+        self.state_chip.setToolTip(detail)
 
     def _load_criteria(self) -> StabilityCriteria:
         c = StabilityCriteria()
