@@ -101,7 +101,7 @@ try:
 
     phase = "warmup"
     command("LON")
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + 1200   # a cold start can take several minutes
     while time.monotonic() < deadline:
         if log_for(3)["run_code"] == 5:
             break
