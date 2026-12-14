@@ -565,6 +565,13 @@ class FCD488:
             s["mode"], s["mode_value"] = parse_mode(self.t.transact("GM"))
         except (LaserError, LinkError):
             s["mode"], s["mode_value"] = None, None
+        # Raw replies, logged (serial trace and CSV) to find which bits follow the rear LEDs
+        # while the laser settles (top LED blinks red/green). Not decoded into the state yet.
+        for key, cmd in (("query_raw", "QUERY"), ("gs_raw", "GS")):
+            try:
+                s[key] = self.t.transact(cmd)
+            except (LaserError, LinkError):
+                s[key] = None
         return s
 
     # control

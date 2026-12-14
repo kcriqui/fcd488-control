@@ -925,7 +925,7 @@ class MainWindow(QMainWindow):
                 s.get("base_temp"), s.get("ld_temp"), s.get("wgp_temp"),
                 " ".join(s.get("alarms", [])),
                 "; ".join(w.title for w in self.monitor.active),
-                self.tracker.state])
+                self.tracker.state, s.get("query_raw"), s.get("gs_raw")])
 
     def _on_status(self, s: dict) -> None:
         self.last_status = s
@@ -1210,7 +1210,7 @@ class MainWindow(QMainWindow):
         self.csv_writer = csv.writer(self.csv_file)
         self.csv_writer.writerow(["timestamp", "current_mA", "power_mW", "mode", "setpoint",
                                   "base_temp_C", "diode_temp_C", "wgp_temp_C", "alarms",
-                                  "warnings", "state"])
+                                  "warnings", "state", "query", "gs"])
         self.log_btn.setText("Logging… (stop)")
         self._log(f"Logging to {path}", "info")
 
