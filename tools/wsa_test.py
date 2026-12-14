@@ -1,4 +1,4 @@
-"""Bench experiment: read QSP as fast as the link allows to see whether QSP field 2 (the live
+"""Bench experiment: read GP, GC and QSP as fast as the link allows to see whether QSP field 2 (the live
 waveguide target) stops moving whenever QSP shows (wsaoff). Kevin's OK (2026-12-14): laser on/off
 and power steps, output into a power sensor. Sends only reads plus LON / LOFF / SM P; leaves the
 power setpoint at 22 mW and always tries LOFF on the way out.
@@ -27,7 +27,7 @@ stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 trace_file = open(LOGS / f"{stamp}_wsa_test_serial.log", "w", buffering=1)
 csv_file = open(LOGS / f"{stamp}_wsa_test.csv", "w", newline="", buffering=1)
 writer = csv.writer(csv_file)
-writer.writerow(["time", "t_s", "phase", "GP", *(f"qsp{i}" for i in range(1, 8)), "wsa", "winf"])
+writer.writerow(["time", "t_s", "phase", "GP", "GC", *(f"qsp{i}" for i in range(1, 8)), "wsa", "winf"])
 
 t = SerialTransport(PORT, trace=lambda line: trace_file.write(
     f"{datetime.now():%H:%M:%S.%f}"[:-3] + " " + line + "\n"))
@@ -40,11 +40,15 @@ def note(text: str) -> None:
     print(f"{datetime.now():%H:%M:%S} {text}", flush=True)
 
 
-def fast_sample() -> tuple[float | None, list[str], str]:
+def fast_sample() -> tuple[float | None, float | None, list[str], str]:
     try:
         gp = laser._num("GP")
     except (LaserError, LinkError, ValueError):
         gp = None
+    try:
+        gc = laser._num("GC")
+    except (LaserError, LinkError, ValueError):
+        gc = None
     raw = laser.raw("QSP")
     nums, wsa, winf = [], "", ""
     for part in raw.replace("\r", "").split("\n"):
@@ -57,18 +61,18 @@ def fast_sample() -> tuple[float | None, list[str], str]:
             winf = part.strip("()")
     nums += [""] * (7 - len(nums))
     writer.writerow([f"{datetime.now():%H:%M:%S.%f}"[:-4], f"{time.monotonic() - t0:.2f}", phase,
-                     gp, *nums[:7], wsa, winf])
-    return gp, nums, wsa
+                     gp, gc, *nums[:7], wsa, winf])
+    return gp, gc, nums, wsa
 
 
 def run_for(seconds: float) -> None:
     end = time.monotonic() + seconds
     last_note, last_wsa = 0.0, None
     while time.monotonic() < end:
-        gp, nums, wsa = fast_sample()
+        gp, gc, nums, wsa = fast_sample()
         now = time.monotonic()
         if wsa != last_wsa or now - last_note > 30:
-            note(f"{phase:12s} P {gp} mW  q2 {nums[1]}  q7 {nums[6]}  {wsa}")
+            note(f"{phase:12s} P {gp} mW  I {gc} mA  q2 {nums[1]}  q7 {nums[6]}  {wsa}")
             last_note, last_wsa = now, wsa
 
 
