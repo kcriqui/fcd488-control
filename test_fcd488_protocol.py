@@ -49,7 +49,7 @@ class SimulatorTests(unittest.TestCase):
     def test_init_session(self):
         info = self.laser.init_session()
         self.assertEqual(info.mode, "P")
-        self.assertEqual(info.pwr_limit, 25)
+        self.assertEqual(info.pwr_limit, 22)   # GPL says 25; the real limit is 22 mW
         self.assertEqual(info.cur_limit, 850)
         self.assertFalse(self.sim.echo)
 

@@ -477,12 +477,18 @@ class SimTransport:
 # High-level driver
 # --------------------------------------------------------------------------
 
+# Kevin 2026-12-14: the real power limit is 22 mW, although GPL reports 25 mW. On the bench
+# `SM P 25` was answered `ERROR: VALUE_RANGE`, output stayed at 22 mW, yet GM then reported
+# `MODE: P 25.00 mW`. So setpoints are capped here, whatever the laser reports.
+PWR_MAX_MW = 22.0
+
+
 @dataclass
 class LaserInfo:
     version: str = "?"
     op_hours: str = "?"
     cur_limit: float = 850.0     # mA; manual says 950, bench notes say 850
-    pwr_limit: float = 25.0      # mW
+    pwr_limit: float = 22.0      # mW; see PWR_MAX_MW
     mode: str = "P"
     pwr_setpoint: float = 0.0
     cur_setpoint: float = 0.0
@@ -527,6 +533,7 @@ class FCD488:
                 setattr(info, attr, self._num(cmd))
             except (LaserError, LinkError):
                 pass
+        info.pwr_limit = min(info.pwr_limit, PWR_MAX_MW)
         mode, _ = parse_mode(self.t.transact("GM"))
         info.mode = mode or "P"
         return info

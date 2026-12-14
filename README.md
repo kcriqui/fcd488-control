@@ -48,8 +48,9 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
 - **Laser ON / OFF.** OFF is always available and is also bound to **Esc**. ON is disabled while
   `GET_ALARM` reports `INTERLOCK`.
 - **Mode.** Power mode (constant power) is the default; current mode is selectable and asks for
-  confirmation the first time. Setpoint limits come from the laser: `GET_PWR_LIM` for power mode,
-  and 0.95 × `GET_CUR_LIM` for current mode.
+  confirmation the first time. Power setpoints are capped at 22 mW, the laser's real limit, although
+  `GET_PWR_LIM` reports 25 mW. Current mode allows up to 0.95 × `GET_CUR_LIM`. The setpoint box's
+  tooltip shows the limit.
 - **Live chart.** Diode current (left axis, mA) and output power (right axis, mW) on one time axis.
   The window can be 1 min, 10 min, 1 h or all data, and you can pause/resume, clear, and save a PNG.
 - **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures, alarms.

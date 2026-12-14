@@ -618,11 +618,8 @@ class MainWindow(QMainWindow):
         self.apply_btn.clicked.connect(self._apply_setpoint)
         sp_row.addWidget(self.setpoint_spin, 1)
         sp_row.addWidget(self.apply_btn)
-        f.addRow("Setpoint", sp_row)
-        self.limit_label = QLabel()
-        f.addRow("Limit", self.limit_label)
-        self.active_mode_label = QLabel("—")
-        f.addRow("Laser is in", self.active_mode_label)
+        self.setpoint_title = QLabel("Setpoint (mW)")
+        f.addRow(self.setpoint_title, sp_row)
         col.addWidget(g)
 
         # Readouts
@@ -837,7 +834,6 @@ class MainWindow(QMainWindow):
         # current mode while the laser is off even when it then runs in power mode.
         self.power_radio.setChecked(True)
         self._mode_radio_changed()
-        self._show_active_mode()
 
     def _on_closed(self, reason: str) -> None:
         self.worker = None
@@ -871,7 +867,6 @@ class MainWindow(QMainWindow):
             self.emission = None
             self.alarms = []
             self.emission_label.setText("Emission: —")
-            self.active_mode_label.setText("—")
             self.status_labels["interlock"].setText("—")
             self.status_labels["interlock"].setStyleSheet("")
             self.monitor.reset()
@@ -1023,7 +1018,6 @@ class MainWindow(QMainWindow):
                 self.info.pwr_setpoint = value
             else:
                 self.info.cur_setpoint = value
-            self._show_active_mode()
             self._log(f"Mode set: {'power' if mode == 'P' else 'current'} {value:g} "
                       f"{'mW' if mode == 'P' else 'mA'}", "info")
         if action in ("on", "off"):
@@ -1102,15 +1096,8 @@ class MainWindow(QMainWindow):
                 i.cur_setpoint = value
         new = (i.mode, i.pwr_setpoint if i.mode == "P" else i.cur_setpoint)
         if new != old:
-            self._show_active_mode()
             self._log(f"Laser reports {'power' if mode == 'P' else 'current'} mode, "
                       f"{new[1]:g} {'mW' if mode == 'P' else 'mA'}", "info")
-
-    def _show_active_mode(self) -> None:
-        i = self.info
-        self.active_mode_label.setText(
-            f"Power mode, {i.pwr_setpoint:g} mW" if i.mode == "P"
-            else f"Current mode, {i.cur_setpoint:g} mA")
 
     # ---------------- user actions ----------------
     def _laser_on(self) -> None:
@@ -1128,19 +1115,19 @@ class MainWindow(QMainWindow):
         i = self.info
         if power:
             self.setpoint_spin.setRange(0.0, i.pwr_limit)
-            self.setpoint_spin.setSuffix(" mW")
             self.setpoint_spin.setDecimals(2)
             self.setpoint_spin.setSingleStep(0.5)
             self.setpoint_spin.setValue(i.pwr_setpoint)
-            self.limit_label.setText(f"{i.pwr_limit:g} mW (GET_PWR_LIM)")
+            self.setpoint_title.setText("Setpoint (mW)")
+            self.setpoint_spin.setToolTip(f"0 to {i.pwr_limit:g} mW")
         else:
             max_cur = 0.95 * i.cur_limit
             self.setpoint_spin.setRange(0.0, max_cur)
-            self.setpoint_spin.setSuffix(" mA")
             self.setpoint_spin.setDecimals(1)
             self.setpoint_spin.setSingleStep(5.0)
             self.setpoint_spin.setValue(i.cur_setpoint)
-            self.limit_label.setText(f"{max_cur:g} mA (0.95 × {i.cur_limit:g} mA)")
+            self.setpoint_title.setText("Setpoint (mA)")
+            self.setpoint_spin.setToolTip(f"0 to {max_cur:g} mA (0.95 × {i.cur_limit:g} mA)")
 
     def _apply_setpoint(self) -> None:
         if not self.worker:
