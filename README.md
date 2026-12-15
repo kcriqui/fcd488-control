@@ -99,7 +99,7 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
     a fresh hold period is required.
   - Diode current is **not** checked by default, because it normally wanders while the power
     servo holds output. A current-trend check can be turned on.
-  - The chart marks "Output on", "Stable after m:ss" (time to stable) and "Stable again".
+  - The chart marks "Output on". "Stable after m:ss" (time to stable) and "Stable again" go to the Console.
     The state is also logged to the CSV.
   - The thresholds are placeholders and can be changed under **Settings → Stability criteria…**
     (saved between sessions). Tune them from a cold-start log.
