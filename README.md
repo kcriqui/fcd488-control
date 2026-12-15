@@ -102,6 +102,7 @@ Still open:
 - `fcd488_monitoring.py`: alarm descriptions, the warnings this tool works out, and the Stable check. No GUI dependencies.
 - `fcd488_simulator.py`: a simulated laser for development and tests (`--simulator`, `--selftest`).
 - `run.sh`: starts the program on Linux, setting up `.venv` on the first run.
+- `docs/sapphire-commands.md`: the Coherent Sapphire serial commands the FCD488 also accepts.
 - `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
 - `tools/`: bench experiment scripts used during development (they switch the laser on and off; close the GUI first, and run them only with the output into a power sensor).
 - `test_fcd488_protocol.py`: unit tests for the modules without a GUI (`python test_fcd488_protocol.py`).

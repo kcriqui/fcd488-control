@@ -34,6 +34,10 @@ How the link behaves
   answer "OK". During warm-up the laser refuses SM with "ERROR: Command ignored during
   warmup / Command failed", but obeys LOFF, and answers a second LON with "OK" (bench).
   With the laser off, SM is accepted (bench).
+* "l=1" / "l=0" switch the laser on / off like LON / LOFF, and "l" alone switches it off
+  (bench, 2026-12-15). They are in neither the manual nor HELP, and they answer with an
+  empty line instead of "OK", so this program doesn't use them.
+  They are Coherent Sapphire commands: see docs/sapphire-commands.md for the others.
 * No command reports a serial number (bench: GV, VER, GS, QUERY, QSP, OT? and GOH tried).
 """
 
