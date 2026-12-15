@@ -7,8 +7,11 @@ QSP in fcd488_protocol.py.
 
 SAFETY: this switches the laser on and off and steps the power. Run it only with the output
 into a power sensor (or a beam dump) and the operator's OK, and close the GUI first. It
-sends only reads plus LON, LOFF and SM P, leaves the power setpoint at 22 mW, and always
-tries LOFF on the way out.
+sends only reads plus LON, LOFF and SM P, and always tries LOFF on the way out. The steps
+end at 22 mW, the bench lasers' stored setpoint. If it is stopped part-way (Ctrl-C, an
+error, a warm-up that never finishes), it sends LOFF and then puts back the power setpoint
+it read at the start. That hasn't been run on a real laser (whether SM is accepted with the
+laser off is unverified): the last line printed shows what the laser then reports.
 
     python tools/wsa_test.py [/dev/ttyUSB0] [hold_minutes]
 
@@ -42,6 +45,9 @@ t = SerialTransport(PORT, trace=lambda line: trace_file.write(
 laser = FCD488(t)
 t0 = time.monotonic()
 phase = "start"
+WARMUP_LIMIT_S = 1200         # a cold start takes ~85 s; allow plenty
+start_sp = None               # the power setpoint before anything is changed
+last_sp = None                # the power setpoint last sent with SM P
 
 
 def note(text: str) -> None:
@@ -85,6 +91,9 @@ def run_for(seconds: float) -> None:
 
 
 def command(cmd: str) -> None:
+    global last_sp
+    if cmd.startswith("SM P "):
+        last_sp = float(cmd.split()[2])
     note(f"> {cmd}  -> {laser.raw(cmd)!r}")
 
 
@@ -95,10 +104,18 @@ def run_code() -> int | None:
 
 try:
     laser.raw("SE OFF")
+    try:
+        start_sp = laser.read_number("GPS")
+    except (LaserError, LinkError, ValueError):
+        pass
+    note(f"stored power setpoint: {start_sp} mW")
     phase = "warmup"
     command("LON")
-    deadline = time.monotonic() + 1200
-    while time.monotonic() < deadline and run_code() != RUN_POWER_MODE:
+    deadline = time.monotonic() + WARMUP_LIMIT_S
+    while run_code() != RUN_POWER_MODE:
+        if time.monotonic() > deadline:
+            # Don't start stepping the power on a laser that isn't running normally.
+            raise SystemExit(f"warm-up not done after {WARMUP_LIMIT_S} s: stopping")
         run_for(3)
     note(f"warm-up done, run code {run_code()}")
 
@@ -113,6 +130,8 @@ finally:
     phase = "off"
     try:
         command("LOFF")
+        if start_sp is not None and last_sp is not None and last_sp != start_sp:
+            command(f"SM P {start_sp:g}")    # stopped part-way: see SAFETY above
         run_for(60)
     finally:
         note(f"power setpoint now {laser.raw('GPS')!r}; mode {laser.raw('GM')!r}")

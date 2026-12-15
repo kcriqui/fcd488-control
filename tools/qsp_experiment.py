@@ -6,8 +6,11 @@ findings are written up at QSP in fcd488_protocol.py.
 
 SAFETY: this switches the laser on and off and changes its mode. Run it only with the
 output into a power sensor (or a beam dump) and the operator's OK, and close the GUI first
-(the port is opened exclusively). It sends only reads plus LON, LOFF and SM, restores the
-stored setpoints at the end, and always tries LOFF on the way out.
+(the port is opened exclusively). It sends only reads plus LON, LOFF and SM, and always
+tries LOFF on the way out. The stored setpoints are put back at the end; if it is stopped
+part-way (Ctrl-C, an error, a warm-up that never finishes), it sends LOFF first and puts
+them back after. That second order hasn't been run on a real laser (whether SM is accepted
+with the laser off is unverified): the last line printed shows what the laser then reports.
 
     python tools/qsp_experiment.py [/dev/ttyUSB0]
 
@@ -43,6 +46,10 @@ t = SerialTransport(PORT, trace=lambda line: trace_file.write(
 laser = FCD488(t)
 t0 = time.monotonic()
 phase = "start"
+WARMUP_LIMIT_S = 1200         # a cold start takes ~85 s; allow plenty
+pwr_sp = cur_sp = None        # the laser's stored setpoints, read before anything is changed
+setpoints_changed = False     # an SM command has been sent
+restored = False
 
 
 def note(text: str) -> None:
@@ -92,8 +99,20 @@ def log_for(seconds: float, every: float = 3.0) -> dict:
 
 
 def command(cmd: str) -> None:
+    global setpoints_changed
+    if cmd.startswith("SM "):
+        setpoints_changed = True
     reply = laser.raw(cmd)
     note(f"> {cmd}  -> {reply!r}")
+
+
+def restore() -> None:
+    """Put the stored setpoints back, ending in power mode."""
+    global restored
+    if cur_sp:
+        command(f"SM I {cur_sp:g}")
+    command(f"SM P {pwr_sp or 22:g}")
+    restored = True
 
 
 try:
@@ -106,10 +125,11 @@ try:
 
     phase = "warmup"
     command("LON")
-    deadline = time.monotonic() + 1200   # a cold start takes ~85 s; allow plenty
-    while time.monotonic() < deadline:
-        if log_for(3)["run_code"] == RUN_POWER_MODE:
-            break
+    deadline = time.monotonic() + WARMUP_LIMIT_S
+    while log_for(3)["run_code"] != RUN_POWER_MODE:
+        if time.monotonic() > deadline:
+            # Don't start stepping setpoints on a laser that isn't running normally.
+            raise SystemExit(f"warm-up not done after {WARMUP_LIMIT_S} s: stopping")
     phase = "stable 22mW"
     row22 = log_for(60)
 
@@ -129,14 +149,14 @@ try:
             log_for(60)
 
     phase = "restore"
-    if cur_sp:
-        command(f"SM I {cur_sp:g}")
-    command(f"SM P {pwr_sp or 22:g}")
+    restore()
     log_for(30)
 finally:
     phase = "off after"
     try:
         command("LOFF")
+        if setpoints_changed and not restored:    # stopped part-way: see SAFETY above
+            restore()
         log_for(60)
     finally:
         note(f"stored setpoints now: {num('GPS')} mW, {num('GCS')} mA; mode {laser.raw('GM')!r}")
