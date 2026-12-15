@@ -31,7 +31,9 @@ How the link behaves
 * A reply arrives 70-100 ms after the command (bench). Numbers come with or without units:
   "0.0", "0.000", "22.0 mW", "469.2 mA", "20.00 C" (bench).
 * Errors look like "ERROR: SYNTAX" or "ERROR: VALUE_RANGE" (bench). Control commands
-  answer "OK". During warm-up the manual says control commands are ignored.
+  answer "OK". The manual says control commands are ignored during warm-up; that is
+  unverified, and the one case seen on the bench says otherwise (a second LASER ON sent
+  8 s into a warm-up was answered "OK").
 * No command reports a serial number (bench: GV, VER, GS, QUERY, QSP, OT? and GOH tried).
 """
 
@@ -192,7 +194,7 @@ def is_fcd488_version(reply: str) -> bool:
 #    8 current setpoint (= GCS)                 19 unknown
 #    9 diode current (= GC)                     20 current limit (= GCL, 850)
 #   10 diode TEC current (= GLTC)               21 power limit (= GPL, 25)
-#   11 waveguide TEC current (= GWTC)           22 phase: 8 off, 11 warming up, 10 running
+#   11 waveguide TEC current (= GWTC)           22 phase: 8 off, 11 and then 10 while on
 #
 # Field 15, the run code, is the one the GUI relies on. QUERY item 10 carries the same code.
 #   0  warming up after LASER ON (also seen before the first LASER ON)
@@ -201,6 +203,8 @@ def is_fcd488_version(reply: str) -> bool:
 #   1  stopped after LASER OFF
 # On two lasers the change from 0 to 5 came in the same second as the top rear LED going
 # from blinking red/green to solid green, so this is the laser's own "warm-up done" signal.
+# Field 22 is not: on laser 1's cold start it went from 11 to 10 while the warm-up was still
+# running, 25 s before the run code changed.
 
 GS_FIELDS = ("ld_temp_sp", "ld_temp", "wgp_temp_sp", "wgp_temp", "base_temp",
              "stage_pwr_sp", "power", "cur_sp", "current", "ld_tec", "wgp_tec",
@@ -560,8 +564,10 @@ class FCD488:
         reply = self.transport.transact(command)
         check_error(reply)
         if not is_ok(reply):
-            raise LinkError(f"{command!r} not acknowledged (reply {reply!r}); "
-                            "the laser ignores control commands while warming up")
+            # The hint is the manual's explanation, and is worded as such: on the bench the
+            # one control command sent during a warm-up (a second LON) was answered OK.
+            raise LinkError(f"{command!r} not acknowledged (reply {reply!r}). The manual says "
+                            "control commands are ignored during warm-up (unverified)")
 
     # ---- connecting ------------------------------------------------------------------
 

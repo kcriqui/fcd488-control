@@ -59,7 +59,10 @@ COMPANY = "Starlight Photonics"
 SUPPORT_EMAIL = "support@starlightphotonics.com"
 
 SIM_PORT = "Simulator"        # the port list's entry for the built-in simulator
-SLOW_POLL_S = 3.0             # status read interval (temperatures, alarms, mode, GS, QSP)
+# Status read interval (temperatures, alarms, mode, GS, QSP). A status read is 13 commands
+# at 70-100 ms each (bench), about 1.2 s, and current/power polls and LASER OFF wait while
+# it runs; every 3 s keeps the link free most of the time.
+SLOW_POLL_S = 3.0
 # The link counts as lost after this many failed reads in a row, of the current/power poll
 # or of the status read (each counted on its own). One timeout is 1 s, so a laser that has
 # stopped answering is noticed within about 5-10 s; a single garbled reply is not.
@@ -1175,8 +1178,13 @@ class MainWindow(QMainWindow):
             labels["interlock"].setStyleSheet(f"color:{GREEN}")
 
     def _update_mode(self, mode: str | None, value: float | None) -> None:
-        """Follow the mode the laser reports (bench: it changes from I to P when the laser
-        starts) and log changes."""
+        """Follow the mode and setpoint the laser reports (GM) and log changes.
+
+        Bench: GM changes by itself. Laser 1 answered I (current mode) while off and P once
+        running. During a cold warm-up GM reports the setpoint of each start-up stage in
+        turn (22 -> 8 -> 18 -> 3 -> 22 mW), so the Console and info.pwr_setpoint show
+        those steps: that is what the laser is regulating to at that moment. The power
+        warning and the Stable check are held off during warm-up for the same reason."""
         info = self.info
         if mode is None:
             return
