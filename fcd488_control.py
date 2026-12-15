@@ -916,7 +916,7 @@ class MainWindow(QMainWindow):
     # ---------------- worker callbacks ----------------
     def _on_sample(self, t: float, cur: float, pwr: float) -> None:
         self.cur_label.setText(f"{cur:.1f} mA")
-        self.pwr_label.setText(f"{pwr:.2f} mW")
+        self.pwr_label.setText(f"{pwr:.1f} mW")    # GP reports 0.1 mW (bench 2026-12-14)
         self.chart.add(t, cur, pwr)
         # No power warning during warm-up: the laser steps its own setpoint then (8, 18, 3 mW...)
         self.monitor.update_sample(time.monotonic(), pwr, self.info.mode,
@@ -938,7 +938,7 @@ class MainWindow(QMainWindow):
             s = self.last_status
             self.csv_writer.writerow([
                 datetime.fromtimestamp(t).isoformat(timespec="milliseconds"),
-                f"{cur:.1f}", f"{pwr:.3f}", self.info.mode,
+                f"{cur:.1f}", f"{pwr:.1f}", self.info.mode,
                 self.info.pwr_setpoint if self.info.mode == "P" else self.info.cur_setpoint,
                 s.get("base_temp"), s.get("ld_temp"), s.get("wgp_temp"), s.get("wgp_target"),
                 " ".join(s.get("alarms", [])),
@@ -1170,7 +1170,7 @@ class MainWindow(QMainWindow):
         i = self.info
         if power:
             self.setpoint_spin.setRange(0.0, i.pwr_limit)
-            self.setpoint_spin.setDecimals(2)
+            self.setpoint_spin.setDecimals(1)        # GPS reports 0.1 mW; finer is untested
             self.setpoint_spin.setSingleStep(0.5)
             self.setpoint_spin.setValue(i.pwr_setpoint)
             self.setpoint_title.setText("Setpoint (mW)")
