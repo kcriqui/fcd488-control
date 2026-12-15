@@ -21,11 +21,13 @@ For development, `python fcd488_control.py --simulator` adds a **Simulator (no h
 
 ## Logs
 
-Every Connect starts a session in the `logs` folder next to the exe or script. If that folder isn't writable, `Documents\FCD488 Control logs` is used instead. **Settings → Open log folder** opens it. Each session writes:
+Logs go in the `logs` folder next to the exe or script. If that folder isn't writable, `Documents\FCD488 Control logs` is used instead. **Settings → Open log folder** opens it. Each Connect can write:
 
-- `YYYYMMDD_HHMMSS_<port>_console.log`: everything shown in the Console, plus a header with the version, port, line ending and stability criteria.
-- `YYYYMMDD_HHMMSS_<port>_serial.log`: every command sent and the exact bytes received, with timing. Unsolicited bytes, such as the power-up banner, are logged too. About 2 MB per hour at 2 Hz.
+- `YYYYMMDD_HHMMSS_<port>_console.log`: everything shown in the Console (commands, replies, state changes, alarms and warnings, with times), plus a header with the version, port and stability criteria. **On by default** (Settings → *Keep a console log*): it's small, and after a long unattended run it shows whether an anomaly came from the laser (an alarm, a warm-up restart, lost contact) or from something else.
+- `YYYYMMDD_HHMMSS_<port>_serial.log`: every command sent and the exact bytes received, with timing. About 2 MB per hour at 2 Hz. **Off by default** (Settings → *Keep a serial trace*); it's for debugging this program.
 - CSV chart data, if **Log to CSV** is on (it saves to the same folder by default).
+
+Switching a log on or off takes effect at once, also while connected.
 
 `"FCD488 Control.exe" --selftest` runs the simulator for about 12 s and writes `logs\selftest_result.txt` (PASS/FAIL). It's a quick check that the exe works on a new PC. Built exes are attached to the GitHub Releases.
 

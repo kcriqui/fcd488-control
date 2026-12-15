@@ -17,7 +17,8 @@ How it fits together
   on the bench); alarms, warnings and the Stable check are in fcd488_monitoring.py; the
   chart in fcd488_chart.py; the simulator in fcd488_simulator.py.
 
-Every connection writes a console log and a raw serial trace to the logs folder.
+Each connection can write a console log and a raw serial trace to the logs folder
+(Settings menu; the console log is on by default, the serial trace off).
 """
 
 from __future__ import annotations
@@ -344,6 +345,7 @@ class MainWindow(QMainWindow):
         self.warmup_done: bool | None = None   # the laser's own flag (GS run code); None = unknown
         self.display_state = "OFF"             # the state shown to the user (and in the CSV)
         self.base_alarm_since: float | None = None   # monotonic time the alarm was first seen
+        self._logged_alerts: set[str] = set()   # alarms/warnings already noted in the Console
         self.monitor = HealthMonitor()
         self.tracker = StabilityTracker(self._load_criteria())
         # Logs and console
@@ -351,6 +353,12 @@ class MainWindow(QMainWindow):
         self.csv_writer = None
         self.console_log: SessionLog | None = None
         self.serial_log: SessionLog | None = None
+        self._session: tuple[str, int] | None = None   # (port, baud) while connected
+        # Each log is optional (Settings menu). The console log is on by default: small, and
+        # it can tell whether an overnight anomaly came from the laser or something else.
+        # The serial trace (every byte, ~2 MB/h at 2 Hz) is for debugging this program.
+        self.keep_console_log = self._setting_on("console_log", True)
+        self.keep_serial_trace = self._setting_on("serial_trace", False)
         self.history: list[str] = []           # console command history (Up / Down)
         self.history_pos = 0
         # While the laser is on, the computer may not shut down, log out or sleep.
@@ -421,6 +429,20 @@ class MainWindow(QMainWindow):
         self.auto_connect_action.toggled.connect(
             lambda on: self.settings.setValue("auto_connect", "true" if on else "false"))
         settings_menu.addAction(self.auto_connect_action)
+        settings_menu.addSeparator()
+        self.console_log_action = QAction("Keep a console log", self, checkable=True,
+                                          checked=self.keep_console_log)
+        self.console_log_action.setToolTip("A text log of everything shown in the Console, "
+                                           "one file per connection.")
+        self.console_log_action.toggled.connect(lambda on: self._log_option_toggled("console", on))
+        self.serial_trace_action = QAction("Keep a serial trace (for debugging)", self,
+                                           checkable=True, checked=self.keep_serial_trace)
+        self.serial_trace_action.setToolTip("Every byte sent to and received from the laser, "
+                                            "with timing; about 2 MB per hour at 2 Hz.")
+        self.serial_trace_action.toggled.connect(lambda on: self._log_option_toggled("serial", on))
+        settings_menu.addAction(self.console_log_action)
+        settings_menu.addAction(self.serial_trace_action)
+        settings_menu.setToolTipsVisible(True)
         help_menu = self.menuBar().addMenu("&Help")
         about = QAction(f"About {APP_NAME}…", self)
         about.triggered.connect(self._about)
@@ -730,7 +752,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("port", port)
         self.settings.setValue("baud", baud)
         self._open_session_logs(port, baud)
-        trace = self.serial_log.write
+        trace = self._write_trace
         if port == SIM_PORT:
             self.sim = SimulatedFCD488(interlock_closed=self.sim_interlock.isChecked(),
                                        base_temp_alarm=self.sim_basetemp.isChecked(),
@@ -818,6 +840,7 @@ class MainWindow(QMainWindow):
             self.link_label.setStyleSheet("")
             self._log("Disconnected", "info")
         self._close_session_logs()
+        self._session = None
         self._auto_connecting = False
         if self._close_after_disconnect:
             self.close()
@@ -1070,6 +1093,7 @@ class MainWindow(QMainWindow):
         if any(is_base_plate_alarm(a.code) for a in alarms):
             warnings = [w for w in warnings if w.key != "base"]  # the laser's alarm says it already
         self._show_alert_rows(alarms, warnings)
+        self._log_alert_changes(alarms, warnings)
 
         lines = []
         for alarm in alarms:
@@ -1095,6 +1119,19 @@ class MainWindow(QMainWindow):
                                   f" border-radius:4px; padding:6px; }}")
         self.banner.setText("<br>".join(lines))
         self.banner.show()
+
+    def _log_alert_changes(self, alarms: list, warnings: list) -> None:
+        """Note each alarm and warning in the Console (and so the console log) when it
+        appears and when it clears, so a long unattended run can be reviewed afterwards."""
+        current = {f"Alarm: {a.title}" for a in alarms} | {f"Warning: {w.title}" for w in warnings}
+        if not self.is_connected:
+            self._logged_alerts = set()
+            return
+        for text in sorted(current - self._logged_alerts):
+            self._log(text, "warn")
+        for text in sorted(self._logged_alerts - current):
+            self._log(f"{text} (cleared)", "info")
+        self._logged_alerts = current
 
     def _show_alert_rows(self, alarms: list, warnings: list) -> None:
         labels = self.status_labels
@@ -1153,7 +1190,11 @@ class MainWindow(QMainWindow):
             return
         mode = "P" if self.power_radio.isChecked() else "I"
         value = round(self.setpoint_spin.value(), 2)
-        if mode == "I" and self.info.mode != "I":
+        # Ask before current mode unless the laser is already running in it (then this only
+        # changes the current). The reported mode alone isn't enough: bench, laser 1 reports
+        # current mode while off after power-up, yet runs in power mode after LASER ON.
+        running_in_current_mode = self.info.mode == "I" and self._laser_is_on()
+        if mode == "I" and not running_in_current_mode:
             answer = QMessageBox.question(
                 self, APP_NAME,
                 "Switch to current mode?\n\nCurrent mode drives the pump diode at a fixed "
@@ -1281,30 +1322,72 @@ class MainWindow(QMainWindow):
             for i, line in enumerate(text.split("\n")):
                 self.console_log.write(f"{stamp} {tag if i == 0 else '    '}{line}")
 
+    def _setting_on(self, key: str, default: bool) -> bool:
+        return str(self.settings.value(key, "true" if default else "false")).lower() == "true"
+
     def _open_session_logs(self, port: str, baud: int) -> None:
-        """Start the console log and raw serial trace for a new connection."""
+        """Start the logs that are switched on, for a new connection."""
         self._close_session_logs()
-        folder = log_dir()
+        self._session = (port, baud)
+        if self.keep_console_log:
+            self._start_log("console")
+        if self.keep_serial_trace:
+            self._start_log("serial")
+
+    def _start_log(self, kind: str) -> None:
+        """Open the console log ("console") or the serial trace ("serial") for the current
+        connection. Its name starts with the time it was opened."""
+        port, baud = self._session
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         tag = re.sub(r"[^A-Za-z0-9]+", "", port)
-        self.console_log = SessionLog(folder / f"{stamp}_{tag}_console.log")
-        self.serial_log = SessionLog(folder / f"{stamp}_{tag}_serial.log")
-        header = [f"{APP_NAME} {APP_VERSION}",
-                  f"Started {datetime.now().isoformat(timespec='seconds')}",
-                  f"Port {port}, {baud} baud, poll {self.poll_combo.currentText()}",
-                  f"Line ending sent: {EOL!r}",
-                  f"Stability criteria: {self.tracker.criteria}",
-                  f"Host: {platform.platform()}, Python {platform.python_version()}", ""]
-        for log in (self.console_log, self.serial_log):
-            for line in header:
-                log.write(line)
-        self._log(f"Session logs: {folder}", "info")
+        log = SessionLog(log_dir() / f"{stamp}_{tag}_{kind}.log")
+        for line in (f"{APP_NAME} {APP_VERSION}",
+                     f"Started {datetime.now().isoformat(timespec='seconds')}",
+                     f"Port {port}, {baud} baud, poll {self.poll_combo.currentText()}",
+                     f"Line ending sent: {EOL!r}",
+                     f"Stability criteria: {self.tracker.criteria}",
+                     f"Host: {platform.platform()}, Python {platform.python_version()}", ""):
+            log.write(line)
+        if kind == "console":
+            self.console_log = log
+        else:
+            self.serial_log = log
+        self._log(f"{'Console log' if kind == 'console' else 'Serial trace'}: {log.path}", "info")
+
+    def _stop_log(self, kind: str) -> None:
+        log = self.console_log if kind == "console" else self.serial_log
+        if log is None:
+            return
+        if kind == "console":
+            self.console_log = None
+        else:
+            self.serial_log = None
+        log.close()
+        self._log(f"{'Console log' if kind == 'console' else 'Serial trace'} closed", "info")
 
     def _close_session_logs(self) -> None:
         for log in (self.console_log, self.serial_log):
             if log:
                 log.close()
         self.console_log = self.serial_log = None
+
+    def _log_option_toggled(self, kind: str, on: bool) -> None:
+        """Settings menu: switching a log on or off takes effect at once if connected."""
+        if kind == "console":
+            self.keep_console_log = on
+            self.settings.setValue("console_log", "true" if on else "false")
+        else:
+            self.keep_serial_trace = on
+            self.settings.setValue("serial_trace", "true" if on else "false")
+        if self._session is not None:
+            self._start_log(kind) if on else self._stop_log(kind)
+
+    def _write_trace(self, line: str) -> None:
+        """The serial trace callback. Called from the worker thread; the trace may be
+        switched on or off while connected, so look it up each time."""
+        log = self.serial_log
+        if log is not None:
+            log.write(line)
 
     CSV_HEADER = ["timestamp", "current_mA", "power_mW", "mode", "setpoint",
                   "base_temp_C", "diode_temp_C", "wgp_temp_C", "wgp_setpoint_C",
@@ -1434,6 +1517,9 @@ def run_selftest(window: MainWindow, app: QApplication) -> None:
         results.append(f"{datetime.now().strftime('%H:%M:%S')} {message}")
 
     def connect():
+        # The self-test always writes both logs (it checks them), without changing the
+        # saved settings.
+        window.keep_console_log = window.keep_serial_trace = True
         window.port_combo.setCurrentIndex(window.port_combo.findData(SIM_PORT))
         window._connect()
 
