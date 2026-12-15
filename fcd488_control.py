@@ -40,6 +40,7 @@ from fcd488_protocol import (BAUD_RATES, BLOCKED_COMMANDS, DEFAULT_BAUD, FCD488,
 from fcd488_protocol import ALARM, OFF, RAMPING, SETTLING, STABLE
 import fcd488_protocol
 from shutdown_guard import ShutdownGuard
+from fcd488_protocol import probe_port
 
 APP_NAME = "FCD488 Control"
 APP_VERSION = "1.0-beta (2026-10-03)"
@@ -114,9 +115,10 @@ class LaserWorker(QThread):
     console = Signal(str, str)                # text, kind: cmd/reply/warn/error
     closed = Signal(str)                      # reason ("" = normal)
 
-    def __init__(self, make_transport, poll_interval: float):
+    def __init__(self, make_transport, poll_interval: float, require_identity: bool = False):
         super().__init__()
         self.make_transport = make_transport
+        self.require_identity = require_identity
         self.poll_interval = poll_interval
         self.jobs: queue.Queue = queue.Queue()
         self._running = True
@@ -133,7 +135,7 @@ class LaserWorker(QThread):
         try:
             transport = self.make_transport()
             laser = FCD488(transport)
-            self.connected.emit(laser.init_session())
+            self.connected.emit(laser.init_session(self.require_identity))
             next_fast = next_slow = 0.0
             failures = 0
             while self._running:
@@ -156,7 +158,11 @@ class LaserWorker(QThread):
                 self.msleep(10)
             self._drain_jobs(laser)  # e.g. a final LASER_OFF
         except Exception as e:  # serial open failures, no reply at connect, ...
-            reason = f"{type(e).__name__}: {e}"
+            if "exclusive" in str(e).lower() or "busy" in str(e).lower():
+                reason = "The port is in use by another program (another FCD488 Control, " \
+                         "a terminal or a bench script). Close it, then connect again."
+            else:
+                reason = f"{type(e).__name__}: {e}"
         finally:
             if transport is not None:
                 try:
@@ -461,6 +467,15 @@ class NoWheelDoubleSpinBox(QDoubleSpinBox):
     def wheelEvent(self, event) -> None:
         event.ignore()
 
+    def textFromValue(self, value: float) -> str:
+        """No padded zeros: 22 -> '22.0', 21.95 -> '21.95' (decimals() is the maximum)."""
+        text = f"{value:.{self.decimals()}f}"
+        if "." in text:
+            text = text.rstrip("0")
+            if text.endswith("."):
+                text += "0"
+        return text
+
 
 def port_sort_key(p) -> tuple:
     """USB-serial adapters first, then other ports, each in natural order (COM2 before COM10)."""
@@ -494,6 +509,7 @@ class MainWindow(QMainWindow):
         self.history: list[str] = []
         self.history_pos = 0
         self._close_after_disconnect = False
+        self._auto_connecting = False
         self.shutdown_guard = ShutdownGuard(self, APP_NAME)
         self.shutdown_guard.note.connect(lambda text: self._log(text, "info"))
         self.monitor = HealthMonitor()
@@ -549,6 +565,13 @@ class MainWindow(QMainWindow):
         open_logs.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir()))))
         settings_menu.addAction(open_logs)
+        self.auto_connect_action = QAction("Connect at startup to the last port", self)
+        self.auto_connect_action.setCheckable(True)
+        self.auto_connect_action.setChecked(
+            str(self.settings.value("auto_connect", "true")).lower() == "true")
+        self.auto_connect_action.toggled.connect(
+            lambda on: self.settings.setValue("auto_connect", "true" if on else "false"))
+        settings_menu.addAction(self.auto_connect_action)
         help_menu = self.menuBar().addMenu("&Help")
         about = QAction(f"About {APP_NAME}…", self)
         about.triggered.connect(self._about)
@@ -564,6 +587,11 @@ class MainWindow(QMainWindow):
         refresh.setToolTip("Rescan serial ports")
         refresh.setFixedWidth(32)
         refresh.clicked.connect(self._refresh_ports)
+        self.find_btn = QPushButton("Find laser")
+        self.find_btn.setToolTip("Ask each USB-serial port 'GV' (read the firmware version) and "
+                                 "pick the one where an FCD488 answers. Sends nothing else and "
+                                 "never turns a laser on.")
+        self.find_btn.clicked.connect(self._find_laser)
         self.baud_combo = QComboBox()
         for b in BAUD_RATES:
             self.baud_combo.addItem(str(b), b)
@@ -573,7 +601,7 @@ class MainWindow(QMainWindow):
         self.connect_btn.clicked.connect(self._toggle_connection)
         self.link_label = QLabel()
 
-        for w in (QLabel("Port"), self.port_combo, refresh, QLabel("Baud"),
+        for w in (QLabel("Port"), self.port_combo, refresh, self.find_btn, QLabel("Baud"),
                   self.baud_combo, self.connect_btn):
             bar.addWidget(w)
         bar.addSpacing(16)
@@ -781,14 +809,63 @@ class MainWindow(QMainWindow):
         idx = self.port_combo.findData(current)
         self.port_combo.setCurrentIndex(max(idx, 0))
 
+    def auto_connect(self) -> None:
+        """At startup: connect to the last port used, if it is present and the setting is on.
+        Identity is required (GV must answer 'Ver x.xx') and a failure is not retried."""
+        if not self.auto_connect_action.isChecked() or self.worker:
+            return
+        last = self.settings.value("port", "")
+        if not last or last == SIM_PORT or self.port_combo.findData(last) < 0:
+            return
+        self.port_combo.setCurrentIndex(self.port_combo.findData(last))
+        self._connect(auto=True)
+
+    def _find_laser(self) -> None:
+        """Probe the USB-serial ports with GV only; select the one(s) that answer."""
+        if self.worker:
+            return
+        self._refresh_ports()
+        try:
+            from serial.tools import list_ports
+            ports = [p for p in sorted(list_ports.comports(), key=port_sort_key)
+                     if port_sort_key(p)[0] is False]          # USB-serial adapters only
+        except ImportError:
+            ports = []
+        baud = self.baud_combo.currentData()
+        self._log(f"Find laser: asking {len(ports)} USB-serial port(s) 'GV' at {baud} baud",
+                  "info")
+        found = []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for p in ports:
+                QApplication.processEvents()
+                version = probe_port(p.device, baud)
+                self._log(f"  {p.device}: {version or 'no FCD488 reply'}", "info")
+                if version:
+                    found.append(p.device)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not found:
+            QMessageBox.information(self, APP_NAME, "No FCD488 answered on any USB-serial port.\n\n"
+                                    "Check the laser is powered, the cable and the baud rate "
+                                    f"({baud}).")
+            return
+        self.port_combo.setCurrentIndex(self.port_combo.findData(found[0]))
+        if len(found) == 1:
+            self._connect()
+        else:
+            self._log(f"FCD488s on {', '.join(found)}: pick one in the port list, then Connect",
+                      "info")
+
     def _toggle_connection(self) -> None:
         if self.worker:
             self._disconnect()
         else:
             self._connect()
 
-    def _connect(self) -> None:
+    def _connect(self, auto: bool = False) -> None:
         port = self.port_combo.currentData()
+        self._auto_connecting = auto
         if not port:
             QMessageBox.information(self, APP_NAME, "No serial port found. Plug in the "
                                     "USB-serial adapter, then press ↻ next to the port list.")
@@ -809,7 +886,8 @@ class MainWindow(QMainWindow):
         else:
             self.sim = None
             make = lambda: SerialTransport(port, baud, trace=trace)
-        self.worker = LaserWorker(make, POLL_RATES[self.poll_combo.currentText()])
+        self.worker = LaserWorker(make, POLL_RATES[self.poll_combo.currentText()],
+                                  require_identity=auto)
         self.worker.connected.connect(self._on_connected)
         self.worker.sample.connect(self._on_sample)
         self.worker.status.connect(self._on_status)
@@ -818,7 +896,7 @@ class MainWindow(QMainWindow):
         self.worker.closed.connect(self._on_closed)
         self.connect_btn.setEnabled(False)
         self.link_label.setText(f"Connecting to {port}…")
-        self._log(f"Connecting to {port} at {baud} baud", "info")
+        self._log(f"{'Auto-connecting' if auto else 'Connecting'} to {port} at {baud} baud", "info")
         self.worker.start()
 
     def _disconnect(self, turn_off: bool | None = None) -> bool:
@@ -852,6 +930,10 @@ class MainWindow(QMainWindow):
         self.chart.set_current_max(info.cur_limit)
         self._log(f"Firmware {info.version}; limits {info.cur_limit:g} mA / "
                   f"{info.pwr_limit:g} mW; mode {info.mode}", "info")
+        if not info.identified:
+            self._log(f"This device answered {info.version!r} to GV, not 'Ver x.xx' like an "
+                      "FCD488. Check the port.", "warn")
+        self._auto_connecting = False
         # The controls default to power mode: users rarely want current mode, and GM reports
         # current mode while the laser is off even when it then runs in power mode.
         self.power_radio.setChecked(True)
@@ -862,7 +944,13 @@ class MainWindow(QMainWindow):
         self.sim = None
         self._set_connected(False)
         self._stop_logging()
-        if reason:
+        if reason and self._auto_connecting:
+            # No pop-up at startup: say so and wait for the user.
+            self._log(f"Auto-connect failed: {reason}. Not retrying; use Find laser or Connect.",
+                      "warn")
+            self.link_label.setText("Not connected (no FCD488 answered on the last port)")
+            self.link_label.setStyleSheet(f"color:{AMBER}; font-weight:bold")
+        elif reason:
             self._log(reason, "error")
             self.link_label.setText("● Disconnected")
             self.link_label.setStyleSheet("color:#c5221f; font-weight:bold")
@@ -872,11 +960,13 @@ class MainWindow(QMainWindow):
             self.link_label.setStyleSheet("")
             self._log("Disconnected", "info")
         self._close_session_logs()
+        self._auto_connecting = False
         if self._close_after_disconnect:
             self.close()
 
     def _set_connected(self, on: bool) -> None:
         self.is_connected = on
+        self.find_btn.setEnabled(not on)
         self.connect_btn.setEnabled(True)
         self.connect_btn.setText("Disconnect" if on else "Connect")
         for w in (self.port_combo, self.baud_combo):
@@ -1398,6 +1488,8 @@ def main() -> None:
     install_session_handlers(app, win)
     if "--selftest" in sys.argv:
         run_selftest(win, app)
+    elif "--simulator" not in sys.argv:
+        QTimer.singleShot(300, win.auto_connect)
     sys.exit(app.exec())
 
 

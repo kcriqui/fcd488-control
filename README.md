@@ -46,6 +46,16 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
 
 ## What it does
 
+- **Connecting.** At startup the GUI connects to the last port used, if it's plugged in
+  (Settings → *Connect at startup to the last port*, on by default). It first sends only `GV` and
+  carries on only if the answer looks like an FCD488 (`Ver 2.21`); otherwise it stays disconnected,
+  says so in the Console and doesn't retry. **Find laser** asks every USB-serial port `GV`, nothing
+  else, and connects if exactly one FCD488 answers (with several, it lists them). Connecting never
+  turns the laser on or changes a setpoint; it only sends `SE OFF` (echo off, the laser's default)
+  and read commands. The port is opened exclusively on Linux/macOS, so a second program trying to use it gets
+  "port in use" instead of mixing its commands with the GUI's. Opening a port can reset some
+  other devices (e.g. an Arduino), which is why Find laser only runs when you press it.
+
 - **Laser ON / OFF.** OFF is always available and is also bound to **Esc**. ON is disabled while
   `GET_ALARM` reports `INTERLOCK`.
 - **Mode.** Power mode (constant power) is the default; current mode is selectable and asks for

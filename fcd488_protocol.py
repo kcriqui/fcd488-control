@@ -14,6 +14,7 @@ Protocol summary (from the manual):
 from __future__ import annotations
 
 import math
+import os
 import random
 import re
 import threading
@@ -475,8 +476,11 @@ class SerialTransport:
                  timeout: float = 1.0, idle_gap: float = 0.05, trace=None):
         import serial  # imported here so the simulator works without pyserial
 
+        # exclusive: a second program (another GUI, a bench script) gets "port busy" instead of
+        # interleaving commands with ours. POSIX only; Windows ports are exclusive anyway.
+        extra = {"exclusive": True} if os.name == "posix" else {}
         self.ser = serial.Serial(port, baud, bytesize=8, parity="N", stopbits=1,
-                                 timeout=0, xonxoff=False, rtscts=False)
+                                 timeout=0, xonxoff=False, rtscts=False, **extra)
         self.timeout = timeout
         self.idle_gap = idle_gap
         self.name = port
@@ -547,6 +551,53 @@ class SimTransport:
 PWR_MAX_MW = 22.0
 
 
+FCD488_VERSION_RE = re.compile(r"^\s*Ver\s*\d+(\.\d+)?", re.IGNORECASE)   # "Ver 2.21"
+
+
+def is_fcd488_version(reply: str) -> bool:
+    """True if a GV reply looks like an FCD488's (both bench lasers: 'Ver 2.21')."""
+    return bool(FCD488_VERSION_RE.match(reply or ""))
+
+
+class NotAnFCD488(Exception):
+    """The port answered, but not like an FCD488."""
+
+
+def probe_port(port: str, baud: int = DEFAULT_BAUD, timeout: float = 0.6) -> str | None:
+    """Ask one serial port 'GV' and return the version text if an FCD488 answers, else None.
+    Sends nothing else; DTR/RTS stay low where the OS allows (opening a port can still
+    reset some devices, e.g. Arduinos); opened exclusively and closed again."""
+    import serial
+    ser = serial.Serial()
+    ser.port, ser.baudrate, ser.timeout = port, baud, 0
+    ser.dtr, ser.rts = False, False
+    if os.name == "posix":
+        ser.exclusive = True
+    try:
+        ser.open()
+    except (serial.SerialException, OSError, ValueError):
+        return None
+    try:
+        ser.reset_input_buffer()
+        ser.write(b"GV" + EOL.encode())
+        buf = bytearray()
+        start = last = time.monotonic()
+        while time.monotonic() - start < timeout:
+            n = ser.in_waiting
+            if n:
+                buf += ser.read(n)
+                last = time.monotonic()
+            elif buf and time.monotonic() - last > 0.05:
+                break
+            time.sleep(0.005)
+        reply = clean_reply(buf.decode("ascii", errors="replace"), "GV")
+        return reply if is_fcd488_version(reply) else None
+    except (serial.SerialException, OSError):
+        return None
+    finally:
+        ser.close()
+
+
 @dataclass
 class LaserInfo:
     version: str = "?"
@@ -554,6 +605,7 @@ class LaserInfo:
     cur_limit: float = 850.0     # mA; manual says 950, bench notes say 850
     pwr_limit: float = 22.0      # mW; see PWR_MAX_MW
     mode: str = "P"
+    identified: bool = False     # GV answered like an FCD488 ("Ver 2.21")
     pwr_setpoint: float = 0.0
     cur_setpoint: float = 0.0
     ld_temp_sp: float | None = None
@@ -581,14 +633,19 @@ class FCD488:
                             "the laser ignores control commands while warming up")
 
     # setup
-    def init_session(self) -> LaserInfo:
-        """Turn echo off and read the static configuration."""
+    def init_session(self, require_identity: bool = False) -> LaserInfo:
+        """Ask GV first, so an unknown device gets nothing else; then turn echo off and read
+        the static configuration. require_identity: raise NotAnFCD488 unless GV answers like
+        an FCD488 (used by auto-connect)."""
+        info = LaserInfo()
+        info.version = self.t.transact("GV") or "?"
+        info.identified = is_fcd488_version(info.version)
+        if require_identity and not info.identified:
+            raise NotAnFCD488(f"the device answered {info.version!r} to GV, not like an FCD488")
         try:
             self.t.transact("SE OFF")
         except LinkError:
             pass
-        info = LaserInfo()
-        info.version = self.t.transact("GV") or "?"
         info.op_hours = self.t.transact("GOH") or "?"
         for attr, cmd in (("cur_limit", "GCL"), ("pwr_limit", "GPL"),
                           ("pwr_setpoint", "GPS"), ("cur_setpoint", "GCS"),
@@ -886,7 +943,7 @@ class SimulatedFCD488:
             if cmd == "GA":
                 return "; ".join(self._alarms())
             if cmd == "GV":
-                return "0.8 (sim)"
+                return "Ver 0.80 (simulator)"
             if cmd == "GOH":
                 s = int(self.op_seconds)
                 return f"{s // 3600} Hours {s % 3600 // 60} Minutes {s % 60} Sec"
