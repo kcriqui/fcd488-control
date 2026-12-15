@@ -181,7 +181,7 @@ class SimulatedFCD488:
 
     def _run_code(self, warmed_up: bool) -> int:
         if self._emit_since is None:
-            return RUN_WARMING_UP if self.on else RUN_STOPPED
+            return RUN_WARMING_UP if self.on and self.interlock_closed else RUN_STOPPED
         if self.mode == "I":
             return RUN_CURRENT_MODE
         return RUN_POWER_MODE if warmed_up else RUN_WARMING_UP
@@ -211,6 +211,8 @@ class SimulatedFCD488:
         wgp_counts = round((target_c - WGP_COUNTS_OFFSET_C) / WGP_COUNTS_SLOPE_C)
         status = (0x61 | (0x08 if self.on else 0) | (0x04 if self._current <= 1 else 0)
                   | (0x02 if self.on and self.mode == "P" else 0))
+        if not self.interlock_closed:
+            status = 0x85    # bench, opened with the laser on; it resumes when closed
         return (f"(qsp) 1100;{wgp_counts};3481;25;{status};{self.cur_sp * 4.096:.0f};"
                 f"{self.pwr_sp * 163.8:.0f}#\r\n(wsaon)#\r\n(winfoff)#")
 

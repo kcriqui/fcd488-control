@@ -269,7 +269,10 @@ def warmup_done(gs: dict | None) -> bool | None:
 #                       0x04 diode not driven (still set for the first seconds after LASER ON)
 #                       0x02 power loop active (power mode)
 #                       0x10 seen only during warm-up, while the waveguide temperature moves
-#                       0x01, 0x20, 0x40 always set
+#                       0x80 interlock open: 133 (0x85) with the laser on when it opened
+#                            (bench 2026-12-15). 0x08 is clear then, yet the laser comes
+#                            back on by itself when the interlock closes.
+#                       0x01 always set; 0x20, 0x40 set except while the interlock is open
 #   6 cur_sp_raw      the current setpoint, 4.096 counts per mA (12 bits, 4096 = 1000 mA).
 #   7 pwr_sp_raw      the power setpoint, 163.8 counts per mW (4095 = 25 mW).
 #

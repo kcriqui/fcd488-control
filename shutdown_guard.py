@@ -101,7 +101,7 @@ class ShutdownGuard(QObject):
             proc.wait(timeout=2)
         except Exception:
             proc.kill()
-        self.note.emit("Laser off: shutdown and log-out no longer blocked")
+        self.note.emit("Shutdown and log-out no longer blocked")
 
     # -- Windows -------------------------------------------------------------
     def _windows(self, on: bool) -> None:

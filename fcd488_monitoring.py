@@ -37,8 +37,9 @@ class AlarmInfo:
 # once they have been seen.
 _ALARM_CATALOG = (
     (r"INTERLOCK|ILK", "fault", "Interlock open",
-     "HD15 pins 1 and 3 are not connected. The laser will not emit until the "
-     "interlock loop is closed.", True),
+     "HD15 pins 1 and 3 are not connected. The laser doesn't emit while the "
+     "interlock is open, but if it was on, it starts emitting again by itself as soon as the "
+     "interlock closes. Press LASER OFF and keep clear of the beam before closing it.", True),
     (r"BASE|PLATE|\bBP\b|\bBT\b", "critical", "Base-plate over temperature",
      "The laser head is too hot and will shut itself down if this lasts more than "
      "2 minutes. The heat sink must dissipate 7 W and keep the head below 45 °C "

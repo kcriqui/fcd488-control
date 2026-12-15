@@ -197,6 +197,17 @@ class LaserEnabledTests(unittest.TestCase):
         for status in (107, 105, 125, 123, 127, 111):     # running; values seen in warm-up
             self.assertTrue(laser_enabled(self.qsp(status), None), status)
 
+    def test_interlock_pauses_the_laser_and_it_resumes(self):
+        self.assertFalse(laser_enabled(self.qsp(133), None))      # bench: interlock open
+        sim = SimulatedFCD488(warmup_s=0.0)
+        laser = FCD488(SimTransport(sim))
+        laser.laser_on()
+        sim.interlock_closed = False
+        status = laser.read_status()
+        self.assertEqual((status["laser_enabled"], status["alarms"]), (False, ["INTERLOCK"]))
+        sim.interlock_closed = True                               # no LON sent
+        self.assertIs(laser.read_status()["laser_enabled"], True)
+
     def test_run_code_when_qsp_is_missing(self):
         self.assertIs(laser_enabled(None, self.gs(1)), False)     # stopped after LASER OFF
         self.assertIs(laser_enabled(None, self.gs(5)), True)

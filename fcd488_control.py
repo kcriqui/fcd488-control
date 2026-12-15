@@ -74,8 +74,9 @@ OFF_ATTEMPTS = 3
 OFF_NOT_CONFIRMED = (f"LASER OFF was not acknowledged ({OFF_ATTEMPTS} attempts). "
                      "The laser may still be on.")
 # Added to a warning whenever contact ends without a confirmed LASER OFF.
-MAKE_SURE_IT_IS_OFF = ("To be sure it is off, open the interlock (HD15 pins 1-3) or switch "
-                       "off its power supply.")
+MAKE_SURE_IT_IS_OFF = ("To be sure it is off, switch off its power supply. Opening the interlock "
+                       "(HD15 pins 1-3) stops the light too, but the laser comes back on by "
+                       "itself when the interlock closes.")
 
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}     # chart history
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}   # seconds per poll
@@ -996,7 +997,7 @@ class MainWindow(QMainWindow):
             return self.switched_on
         return self.last_current is not None and self.last_current > DRAWING_CURRENT_MA
 
-    def _follow_laser_on_off(self, reported: bool | None) -> None:
+    def _follow_laser_on_off(self, reported: bool | None, interlock_open: bool) -> None:
         """Take on/off from the laser's own status (each status read), so the state shown,
         the shutdown guard and the "turn the laser off?" question stay right when the laser
         was switched without this program knowing: it was already running at connect, LON
@@ -1005,7 +1006,14 @@ class MainWindow(QMainWindow):
 
         When the report contradicts a LASER ON / OFF the laser acknowledged, it is believed
         only at the second status read in a row, in case one was taken mid-change. Bench: the
-        status follows a command within about 0.1 s."""
+        status follows a command within about 0.1 s.
+
+        Interlock: while it is open the laser reports OFF, but it has only paused. It comes
+        back on by itself when the interlock closes, with no LASER ON (bench, 2026-12-15). So
+        a laser that was on still counts as on: the shutdown guard stays, and closing the
+        window still asks whether to turn it off. LASER OFF counts as off, as always."""
+        if interlock_open and self.switched_on and reported is False:
+            reported = True
         if reported is None or reported == self.switched_on:
             self._on_off_disagreements = 0
             return
@@ -1106,7 +1114,8 @@ class MainWindow(QMainWindow):
         # No power warning during warm-up: the laser steps its own setpoint then.
         self.monitor.update_sample(mono, pwr, self.info.mode,
                                    self.info.pwr_setpoint,
-                                   self._laser_is_on() and not self._warming_up())
+                                   self._laser_is_on() and not self._warming_up()
+                                   and "INTERLOCK" not in self.alarms)
         self._refresh_alerts()
         was_stable = self.tracker.state == STABLE
         first_time = self.tracker.time_to_stable is None
@@ -1123,7 +1132,6 @@ class MainWindow(QMainWindow):
     def _on_status(self, status: dict) -> None:
         """The slower status read (every SLOW_POLL_S)."""
         self.last_status = status
-        self._follow_laser_on_off(status.get("laser_enabled"))
         self._update_mode(status.get("mode"), status.get("mode_value"))
         for key in ("ld_temp_sp", "wgp_temp_sp"):     # the laser retunes these while running
             if status.get(key) is not None:
@@ -1137,8 +1145,15 @@ class MainWindow(QMainWindow):
         # A status read without a usable GA reply keeps the alarms last read, and says so
         # (_refresh_alerts): showing "none" would claim something that wasn't checked.
         self.alarms_unread = status["alarms"] is None
+        was_interlocked = "INTERLOCK" in self.alarms
         if not self.alarms_unread:
             self.alarms = status["alarms"]
+        interlock_open = "INTERLOCK" in self.alarms
+        self._follow_laser_on_off(status.get("laser_enabled"), interlock_open)
+        if interlock_open != was_interlocked and self._laser_is_on():
+            self._log("Interlock open with the laser on: it will start emitting again by itself "
+                      "when the interlock closes" if interlock_open else
+                      "Interlock closed: the laser turns itself back on", "warn")
         self._show_status_values(status, wgp_setpoint)
 
         warmup_done = status.get("warmup_done")
