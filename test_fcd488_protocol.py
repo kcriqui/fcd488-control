@@ -145,10 +145,11 @@ class SimulatorTests(unittest.TestCase):
         with self.assertRaises(LaserError):
             self.laser.laser_on()
 
-    def test_warmup_ignores_active_commands(self):
+    def test_warmup_refuses_setpoints_but_not_laser_off(self):
         laser = FCD488(SimTransport(SimulatedFCD488(warmup_s=60)))
-        with self.assertRaises(LinkError):
-            laser.laser_on()
+        with self.assertRaisesRegex(LaserError, "ignored during warmup"):   # the real reply
+            laser.set_mode("P", 21)
+        laser.laser_off()                                 # bench: obeyed during warm-up
         self.assertGreaterEqual(laser.read_current(), 0)  # passive reads still work
 
     def test_long_and_short_names(self):

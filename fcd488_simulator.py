@@ -61,8 +61,11 @@ _ALIASES = {
     "GET_WGP_TEMP": "GWT", "GET_WGP_TEMP_SP": "GWTS",
 }
 
-# Control ("active") commands: the manual says these are ignored during warm-up.
-_CONTROL_COMMANDS = {"SB", "SC", "SE", "LON", "LOFF", "SM", "SP"}
+# Control commands refused during warm-up, with the real laser's reply to SM (bench). LOFF and
+# SE are not among them: the real laser obeys them. (The real one also accepts LON; this simulator's
+# warm-up runs from power-up, so it refuses LON until it is over.)
+_REFUSED_IN_WARMUP = {"SB", "SC", "LON", "SM", "SP"}
+_WARMUP_REFUSAL = "ERROR: Command ignored during warmup\r\nCommand failed"
 
 
 @dataclass
@@ -71,7 +74,7 @@ class SimulatedFCD488:
     generation), with a power servo that adjusts the current to hold the setpoint.
     The flags below can be changed while it runs (the GUI's Simulator menu does)."""
 
-    warmup_s: float = 8.0                  # control commands ignored this long after start
+    warmup_s: float = 8.0                  # control commands refused this long after start
     startup_tau_s: float = 20.0            # time constant of the conversion efficiency rise
     threshold_ma: float = 300.0
     k: float = 20.0 / 250.0 ** 2           # mW per mA²: 20 mW at 550 mA
@@ -249,8 +252,8 @@ class SimulatedFCD488:
         parts = line.split()
         command = _ALIASES.get(parts[0].upper(), parts[0].upper())
         args = parts[1:]
-        if command in _CONTROL_COMMANDS and self.warming_up():
-            return ""    # ignored during warm-up, per the manual
+        if command in _REFUSED_IN_WARMUP and self.warming_up():
+            return _WARMUP_REFUSAL
 
         def arg(i: int = 0) -> float:
             return float(args[i])

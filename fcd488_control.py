@@ -1004,8 +1004,8 @@ class MainWindow(QMainWindow):
         down (the manual: a base-plate alarm lasting 2 minutes).
 
         When the report contradicts a LASER ON / OFF the laser acknowledged, it is believed
-        only at the second status read in a row: how soon the status follows a command
-        hasn't been timed on the bench, and one read may have been taken mid-change."""
+        only at the second status read in a row, in case one was taken mid-change. Bench: the
+        status follows a command within about 0.1 s."""
         if reported is None or reported == self.switched_on:
             self._on_off_disagreements = 0
             return

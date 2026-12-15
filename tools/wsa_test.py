@@ -10,8 +10,8 @@ into a power sensor (or a beam dump) and the operator's OK, and close the GUI fi
 sends only reads plus LON, LOFF and SM P, and always tries LOFF on the way out. The steps
 end at 22 mW, the bench lasers' stored setpoint. If it is stopped part-way (Ctrl-C, an
 error, a warm-up that never finishes), it sends LOFF and then puts back the power setpoint
-it read at the start. That hasn't been run on a real laser (whether SM is accepted with the
-laser off is unverified): the last line printed shows what the laser then reports.
+it read at the start (bench: SM is accepted with the laser off). Stopping this script
+part-way hasn't been tried on a real laser: the last line printed shows what it then reports.
 
     python tools/wsa_test.py [/dev/ttyUSB0] [hold_minutes]
 

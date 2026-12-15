@@ -9,8 +9,8 @@ output into a power sensor (or a beam dump) and the operator's OK, and close the
 (the port is opened exclusively). It sends only reads plus LON, LOFF and SM, and always
 tries LOFF on the way out. The stored setpoints are put back at the end; if it is stopped
 part-way (Ctrl-C, an error, a warm-up that never finishes), it sends LOFF first and puts
-them back after. That second order hasn't been run on a real laser (whether SM is accepted
-with the laser off is unverified): the last line printed shows what the laser then reports.
+them back after (bench: SM is accepted with the laser off). Stopping this script part-way
+hasn't been tried on a real laser: the last line printed shows what the laser then reports.
 
     python tools/qsp_experiment.py [/dev/ttyUSB0]
 

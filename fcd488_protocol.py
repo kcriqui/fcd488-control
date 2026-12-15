@@ -31,9 +31,9 @@ How the link behaves
 * A reply arrives 70-100 ms after the command (bench). Numbers come with or without units:
   "0.0", "0.000", "22.0 mW", "469.2 mA", "20.00 C" (bench).
 * Errors look like "ERROR: SYNTAX" or "ERROR: VALUE_RANGE" (bench). Control commands
-  answer "OK". The manual says control commands are ignored during warm-up; that is
-  unverified, and the one case seen on the bench says otherwise (a second LASER ON sent
-  8 s into a warm-up was answered "OK").
+  answer "OK". During warm-up the laser refuses SM with "ERROR: Command ignored during
+  warmup / Command failed", but obeys LOFF, and answers a second LON with "OK" (bench).
+  With the laser off, SM is accepted (bench).
 * No command reports a serial number (bench: GV, VER, GS, QUERY, QSP, OT? and GOH tried).
 """
 
@@ -318,8 +318,8 @@ def laser_enabled(qsp: dict | None, gs: dict | None) -> bool | None:
     during warm-up. Without a QSP reply the GS run code is used: 1 is off, 5 and 2 are on,
     and 0 says nothing (it is "warming up", but was also seen before the first LASER ON).
 
-    UNVERIFIED as the GUI's on/off signal: the bit was decoded from logs, and how soon it
-    follows LASER ON / LASER OFF, or a shutdown by the laser itself, hasn't been timed."""
+    Bench (2026-12-15): the bit had changed at the first QSP read after LON and after LOFF,
+    0.11 s later. A shutdown by the laser itself hasn't been seen."""
     if qsp is not None:
         return bool(qsp["status"] & QSP_LASER_ENABLED)
     if gs is not None:
@@ -564,10 +564,8 @@ class FCD488:
         reply = self.transport.transact(command)
         check_error(reply)
         if not is_ok(reply):
-            # The hint is the manual's explanation, and is worded as such: on the bench the
-            # one control command sent during a warm-up (a second LON) was answered OK.
-            raise LinkError(f"{command!r} not acknowledged (reply {reply!r}). The manual says "
-                            "control commands are ignored during warm-up (unverified)")
+            # Not the warm-up refusal: that is an "ERROR: ..." reply, raised above.
+            raise LinkError(f"{command!r} not acknowledged (reply {reply!r})")
 
     # ---- connecting ------------------------------------------------------------------
 
@@ -699,8 +697,10 @@ class FCD488:
     def set_mode(self, mode: str, value: float) -> None:
         """SET_MODE: "P" with a power in mW, or "I" with a current in mA.
 
-        Bench: setpoints with two decimals are accepted ("SM P 21.95"); whether the laser
-        stores 21.95 exactly is unchecked (its internal step is 0.0061 mW)."""
+        Bench: setpoints with two decimals are accepted and stored ("SM P 21.95":
+        QSP then reads 3595 counts, 22 mW reads 3603), though GPS shows one decimal. SM is
+        refused during warm-up (LaserError). In current mode the diode runs a little under
+        the setpoint (264.0 mA at 268)."""
         if mode not in ("P", "I"):
             raise ValueError(mode)
         self._control(f"SM {mode} {value:g}")

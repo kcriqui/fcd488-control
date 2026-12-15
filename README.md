@@ -58,7 +58,7 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
 - **Status** is read every 3 s: base plate, diode and waveguide temperatures with their setpoints, both TEC currents, interlock (open/closed, taken from `GET_ALARM`), alarms, operating hours and firmware.
 - **Laser panel:** the LASER ON and LASER OFF buttons, with the one that matches the laser highlighted, and a state; hover over it for details:
   - **OFF**: the laser is off.
-  - **WARMUP**: from LASER ON until the laser itself reports warm-up done, which is when the top rear LED stops blinking red/green. During warm-up the output steps through several levels and briefly drops to zero; that's normal.
+  - **WARMUP**: from LASER ON until the laser itself reports warm-up done, which is when the top rear LED stops blinking red/green. During warm-up the output steps through several levels and briefly drops to zero; that's normal. The laser refuses setpoint and mode changes until it's done; LASER OFF works.
   - **CURRENT**: running in current mode (fixed diode current). Power isn't regulated, so it isn't checked against limits.
   - **SETTLING**: warmed up in power mode, but the power is outside this tool's limits.
   - **STABLE**: the power has stayed within the limits for the hold time.
@@ -81,7 +81,7 @@ The GUI reads current and power at the selected rate (0.5–5 Hz) and the temper
 
 ## Tested, and still open
 
-Tested on two FCD488s (firmware `Ver 2.21`, December 2026): connecting, ON/OFF, power and current mode, warm-up detection, alarms (interlock), the chart and logging.
+Tested on two FCD488s (firmware `Ver 2.21`, December 2026): connecting, ON/OFF, power and current mode, warm-up detection, on/off read-back, alarms (interlock), the chart and logging.
 
 - The highest power setpoint the laser accepts is 22 mW, although it reports a 25 mW limit, so the GUI caps power at 22 mW.
 - No serial number can be read over RS-232.
@@ -92,7 +92,6 @@ Still open:
 2. **`QUERY`** decoding follows Table 10 and is partly unverified.
 3. The current limit read 850 mA on both lasers; the manual says 950 mA. The GUI uses what the laser reports.
 4. The shutdown guard is untested on Windows.
-5. **On/off read-back.** The GUI takes "laser on" from a status bit in the `QSP` reply that was worked out from bench logs. It hasn't been tried on a real laser as the GUI's on/off signal yet.
 
 ## Files
 
