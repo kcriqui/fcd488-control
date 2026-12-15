@@ -33,7 +33,7 @@ Logs go in the `logs` folder next to the exe or script. If that folder isn't wri
 
 Switching a log on or off takes effect at once, also while connected.
 
-`"FCD488 Control.exe" --selftest` runs the simulator for about 12 s and writes `logs\selftest_result.txt` (PASS/FAIL). It's a quick check that the exe works on a new PC. Built exes are attached to the GitHub Releases.
+`"FCD488 Control.exe" --selftest` runs the simulator for about 12 s and writes `logs\selftest_result.txt` (PASS/FAIL, with each check; the exit code is 0 or 1). It passes if the simulated laser came on, gave output and was switched off again, and the run's two log files were written. It's a quick check that the exe works on a new PC. Built exes are attached to the GitHub Releases.
 
 ## Wiring (HD15 on the laser head)
 

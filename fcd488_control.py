@@ -1735,12 +1735,24 @@ def main() -> None:
 
 def run_selftest(window: MainWindow, app: QApplication) -> None:
     """A ~12 s simulator run that exercises the GUI and logging, then writes
-    logs/selftest_result.txt (PASS/FAIL) and exits. A quick check that a build works on a
-    new PC."""
+    logs/selftest_result.txt (PASS/FAIL, with each check) and exits; the exit code is 0
+    for PASS and 1 for FAIL. A quick check that a build works on a new PC.
+
+    It passes only on what this run did: the simulated laser came on and gave output, the
+    GUI showed that, the laser was switched off at the end, and this run's own two log
+    files hold the commands. (It used to pass on any two Simulator logs in the folder,
+    which could be an earlier run's, and whether or not LASER ON had worked.)"""
     results = []
+    failures = []
+    run = {}     # what later steps need from earlier ones: the simulator, the log files
 
     def note(message):
         results.append(f"{datetime.now().strftime('%H:%M:%S')} {message}")
+
+    def expect(ok, what):
+        note(("ok    " if ok else "FAIL  ") + what)
+        if not ok:
+            failures.append(what)
 
     def connect():
         # The self-test always writes both logs (it checks them), without changing the
@@ -1750,29 +1762,51 @@ def run_selftest(window: MainWindow, app: QApplication) -> None:
         window._connect()
 
     def laser_on():
-        if not window.sim:
-            note("FAIL: simulator did not connect")
-            return
-        window.sim.warmup_s = 0.0
-        window.sim.startup_tau_s = 2.0
-        window._laser_on()
+        run["sim"] = window.sim          # the window forgets it at disconnect
+        expect(window.sim is not None and window.is_connected, "connected to the simulator")
+        if window.sim:
+            window.sim.warmup_s = 0.0
+            window.sim.startup_tau_s = 2.0
+            window._laser_on()
 
     def check():
+        sim = run["sim"]
+        power = window.chart.pwr.values[-1] if len(window.chart.pwr) else 0.0
         note(f"power {window.pwr_label.text()}, current {window.cur_label.text()}, "
-             f"state {window.tracker.state}, alarms {window.alarms or 'none'}")
+             f"state {window.display_state}, alarms {window.alarms or 'none'}")
+        expect(sim is not None and sim.on, "the simulated laser is switched on")
+        expect(window.switched_on is True, "the GUI read back that the laser is on")
+        # 7.5 s after LASER ON the simulator is at 97 % of its setpoint; half of it is
+        # asked for, so a slow PC doesn't fail the test.
+        expect(power >= 0.5 * window.info.pwr_setpoint,
+               f"output power read: at least half the {window.info.pwr_setpoint:g} mW setpoint")
+        expect(window.display_state in ("SETTLING", "STABLE"),
+               "the state shown is SETTLING or STABLE")
+        expect(not window.alarms, "no alarms")
+        run["logs"] = [log.path for log in (window.console_log, window.serial_log) if log]
         window._capture_query()
 
     def finish():
         window._disconnect(turn_off=True)
 
     def write_summary():
-        logs = sorted(log_dir().glob("*_Simulator_*.log"))[-2:]
-        ok = window.cur_label.text() != "—" and len(logs) == 2
+        sim = run.get("sim")
+        expect(window.worker is None, "disconnected")
+        expect(sim is not None and not sim.on, "the simulated laser was switched off")
+        logs = run.get("logs", [])
         note(f"log files: {[f.name for f in logs]}")
-        note("RESULT: PASS" if ok else "RESULT: FAIL")
+        texts = [f.read_text(encoding="utf-8") if f.exists() else "" for f in logs]
+        expect(len(logs) == 2, "this run opened a console log and a serial trace")
+        if len(logs) == 2:
+            console, trace = texts
+            expect("> LASER_ON" in console and "> QUERY" in console,
+                   "the console log holds this run's LASER_ON and QUERY")
+            expect("TX b'LON" in trace and "TX b'LOFF" in trace,
+                   "the serial trace holds this run's LON and LOFF")
+        note("RESULT: FAIL" if failures else "RESULT: PASS")
         (log_dir() / "selftest_result.txt").write_text(
             f"{APP_NAME} {APP_VERSION} self-test\n" + "\n".join(results) + "\n", encoding="utf-8")
-        app.quit()
+        app.exit(1 if failures else 0)
 
     for delay_ms, step in ((300, connect), (1500, laser_on), (9000, check), (10500, finish),
                            (12000, write_summary)):
