@@ -224,7 +224,11 @@ class LaserWorker(QThread):
                     self.console.emit(reply, "reply")
                     self.console.emit("Decoded (UNVERIFIED: Table 10 scaling, ok=0/bad=1 "
                                       "assumed):\n" + "\n".join(decode_query(reply)), "info")
-            except (LinkError, LaserError) as e:
+            except (LinkError, LaserError, ValueError) as e:
+                # ValueError: a command that can't be sent at all (e.g. text that isn't
+                # ASCII). It must only fail that command: if it escaped to run(), the
+                # link would close and leave a running laser uncontrolled. A port error
+                # (OSError) does end the session.
                 self.console.emit(f"{action}: {e}", "error")
                 self.acked.emit("failed", action)
 
@@ -1285,6 +1289,13 @@ class MainWindow(QMainWindow):
             return
         if text.split()[0].upper() in BLOCKED_COMMANDS:
             self._log(f"{text.split()[0]} (service login) is blocked in this GUI", "warn")
+            return
+        odd = sorted({c for c in text if not (c.isascii() and c.isprintable())})
+        if odd:
+            # Typically a non-breaking space or a typographic character pasted from a
+            # document. The text stays in the box so it can be corrected.
+            self._log("Not sent: the laser's commands are plain ASCII, and this text contains "
+                      + ", ".join(f"{c!r} (U+{ord(c):04X})" for c in odd), "warn")
             return
         self.history.append(text)
         self.history_pos = len(self.history)
