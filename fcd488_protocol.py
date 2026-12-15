@@ -263,6 +263,7 @@ def warmup_done(gs: dict | None) -> bool | None:
 QSP_FIELDS = ("ld_sp_raw", "wgp_target_raw", "raw3", "pwr_full_scale", "status",
               "cur_sp_raw", "pwr_sp_raw")
 WGP_COUNTS_SLOPE_C, WGP_COUNTS_OFFSET_C = 0.009994, 8.958    # field 2 -> °C
+QSP_LASER_ENABLED = 0x08    # status bit: set by LASER ON, cleared by LASER OFF
 
 
 def parse_qsp(reply: str) -> dict | None:
@@ -287,6 +288,30 @@ def parse_qsp(reply: str) -> dict | None:
     target_c = WGP_COUNTS_SLOPE_C * result["wgp_target_raw"] + WGP_COUNTS_OFFSET_C
     result["wgp_target_c"] = round(target_c, 2)
     return result
+
+
+def laser_enabled(qsp: dict | None, gs: dict | None) -> bool | None:
+    """Whether the laser is switched on, as the laser itself reports it: True from LASER ON
+    until LASER OFF (warm-up included), False when off, None if the replies don't say.
+
+    Taken from QSP's status bit 0x08. Bench: the status read 101 (bit clear) with the laser
+    off and 107 / 105 while running; on the cold start the bit came on at LASER ON, before
+    any light, and stayed set while the output dropped to 0 between the warm-up passes
+    (status 123, 127, 111 on laser 1). So unlike the diode current it doesn't flicker
+    during warm-up. Without a QSP reply the GS run code is used: 1 is off, 5 and 2 are on,
+    and 0 says nothing (it is "warming up", but was also seen before the first LASER ON).
+
+    UNVERIFIED as the GUI's on/off signal: the bit was decoded from logs, and how soon it
+    follows LASER ON / LASER OFF, or a shutdown by the laser itself, hasn't been timed."""
+    if qsp is not None:
+        return bool(qsp["status"] & QSP_LASER_ENABLED)
+    if gs is not None:
+        run_code = int(gs["run_code"])
+        if run_code == RUN_STOPPED:
+            return False
+        if run_code in (RUN_POWER_MODE, RUN_CURRENT_MODE):
+            return True
+    return None
 
 
 # ==========================================================================================
@@ -576,7 +601,8 @@ class FCD488:
         Keys: base_temp, ld_temp, wgp_temp (°C), ld_tec, wgp_tec (mA), ld_temp_sp,
         wgp_temp_sp (°C), alarms (list), mode and mode_value (from GM), the raw QUERY, GS
         and QSP replies (query_raw, gs_raw, qsp_raw, logged to the CSV), and decoded from
-        them: gs, warmup_done, qsp, wgp_target (the live waveguide setpoint, °C).
+        them: gs, warmup_done, qsp, wgp_target (the live waveguide setpoint, °C) and
+        laser_enabled (whether the laser is switched on, see laser_enabled()).
 
         A value that couldn't be read is None, alarms included: one missing or odd reply
         must not cost the rest of the status (the GUI says so when the alarms weren't
@@ -628,6 +654,7 @@ class FCD488:
         status["warmup_done"] = warmup_done(status["gs"])
         status["qsp"] = parse_qsp(status["qsp_raw"]) if status["qsp_raw"] else None
         status["wgp_target"] = status["qsp"]["wgp_target_c"] if status["qsp"] else None
+        status["laser_enabled"] = laser_enabled(status["qsp"], status["gs"])
         return status
 
     # ---- control ---------------------------------------------------------------------

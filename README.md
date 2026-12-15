@@ -49,7 +49,7 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
 ## What it does
 
 - **Connecting.** At startup the GUI connects to the last port used, if it's plugged in (Settings → *Connect at startup to the last port*, on by default). It first sends only `GV` and carries on only if the answer looks like an FCD488 (`Ver 2.21`); otherwise it stays disconnected, says so in the Console and doesn't retry. **Find laser** asks every USB-serial port `GV`, nothing else, and connects if exactly one FCD488 answers (with several, it lists them). Connecting never turns the laser on or changes a setpoint; it only sends `SE OFF` (echo off, the laser's default) and read commands. The port is opened exclusively on Linux/macOS, so a second program trying to use it gets "port in use" instead of mixing its commands with the GUI's. Opening a port can reset some other devices (e.g. an Arduino), which is why Find laser only runs when you press it.
-- **Laser ON / OFF.** OFF is always available and is also bound to **Esc**. ON is disabled while `GET_ALARM` reports `INTERLOCK`.
+- **Laser ON / OFF.** OFF is always available and is also bound to **Esc**. ON is disabled while `GET_ALARM` reports `INTERLOCK`. Whether the laser is on is read back from the laser with each status read, so the display stays right if it was already running when you connected, was switched from the Console, or shut itself down; the Console notes it when the laser's report differs from the last button pressed.
 - **Mode.** Power mode (constant power) is the default; current mode is selectable and asks for confirmation the first time. Power setpoints are capped at 22 mW, the laser's real limit, although `GET_PWR_LIM` reports 25 mW. Current mode allows up to 0.95 × `GET_CUR_LIM`. The setpoint box's tooltip shows the limit.
 - **Live chart.** Diode current (left axis, mA) and output power (right axis, mW) on one time axis. The window can be 1 min, 10 min, 1 h or all data, and you can pause/resume, clear, and save a PNG.
 - **No shutdown with the laser on.** While the laser is on, the computer won't log out, shut down or sleep: the shut-down dialog names FCD488 Control and the reason ("Laser is on: turn it off in FCD488 Control first"). On Linux this uses the desktop session and logind (needs the system's `python3-dbus`, standard on Mint/Ubuntu), so `reboot` in a terminal is refused too; on Windows it uses the standard shutdown-block reason (not yet tested on Windows). If the system terminates the app anyway, it turns the laser off on the way out. A crash or power cut can't be caught.
@@ -92,6 +92,7 @@ Still open:
 2. **`QUERY`** decoding follows Table 10 and is partly unverified.
 3. The current limit read 850 mA on both lasers; the manual says 950 mA. The GUI uses what the laser reports.
 4. The shutdown guard is untested on Windows.
+5. **On/off read-back.** The GUI takes "laser on" from a status bit in the `QSP` reply that was worked out from bench logs. It hasn't been tried on a real laser as the GUI's on/off signal yet.
 
 ## Files
 

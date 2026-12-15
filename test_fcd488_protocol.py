@@ -9,8 +9,8 @@ import unittest
 from fcd488_monitoring import (ALARM, OFF, RAMPING, SETTLING, STABLE, HealthMonitor,
                                StabilityCriteria, StabilityTracker, describe_alarm)
 from fcd488_protocol import (FCD488, LaserError, LinkError, clean_reply, decode_query,
-                             parse_alarms, parse_gs, parse_mode, parse_number, parse_qsp,
-                             warmup_done)
+                             laser_enabled, parse_alarms, parse_gs, parse_mode, parse_number,
+                             parse_qsp, warmup_done)
 from fcd488_simulator import SimTransport, SimulatedFCD488
 
 
@@ -158,6 +158,38 @@ class ParseModeTests(unittest.TestCase):
         # Real FCD488 2026-12-14: off at power-up, then running.
         self.assertEqual(parse_mode("MODE: I 469.20 mA"), ("I", 469.2))
         self.assertEqual(parse_mode("MODE: P 22.00 mW"), ("P", 22.0))
+
+
+class LaserEnabledTests(unittest.TestCase):
+    """On/off as the laser reports it (QSP status bit 0x08, else the GS run code)."""
+
+    @staticmethod
+    def qsp(status: int) -> dict:
+        return parse_qsp(f"(qsp) 1100;3039;3481;25;{status};1391;3603#")
+
+    @staticmethod
+    def gs(run_code: int) -> dict:
+        return parse_gs(";".join(["0"] * 14 + [str(run_code)] + ["0"] * 7))
+
+    def test_bench_status_values(self):
+        self.assertFalse(laser_enabled(self.qsp(101), None))      # off
+        for status in (107, 105, 125, 123, 127, 111):     # running; values seen in warm-up
+            self.assertTrue(laser_enabled(self.qsp(status), None), status)
+
+    def test_run_code_when_qsp_is_missing(self):
+        self.assertIs(laser_enabled(None, self.gs(1)), False)     # stopped after LASER OFF
+        self.assertIs(laser_enabled(None, self.gs(5)), True)
+        self.assertIs(laser_enabled(None, self.gs(2)), True)
+        self.assertIsNone(laser_enabled(None, self.gs(0)))        # also seen before LASER ON
+        self.assertIsNone(laser_enabled(None, None))
+
+    def test_simulator_reports_on_and_off(self):
+        laser = FCD488(SimTransport(SimulatedFCD488(warmup_s=0.0)))
+        self.assertIs(laser.read_status()["laser_enabled"], False)
+        laser.laser_on()
+        self.assertIs(laser.read_status()["laser_enabled"], True)
+        laser.laser_off()
+        self.assertIs(laser.read_status()["laser_enabled"], False)
 
 
 class QspTests(unittest.TestCase):

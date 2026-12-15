@@ -362,7 +362,12 @@ class MainWindow(QMainWindow):
         self.alarms: list[str] = []            # the alarms last read from the laser (GA)
         self.alarms_unread = False             # the latest GA got no usable reply
         self.last_status: dict = {}
-        self.emission: bool | None = None      # last acknowledged LASER ON / OFF
+        # Whether the laser is switched on (LASER ON given, warm-up included): what the
+        # laser last reported, or the last LASER ON / OFF it acknowledged if that is newer.
+        # None = not known yet (just connected). See _laser_is_on and _follow_laser_on_off.
+        self.switched_on: bool | None = None
+        self._on_off_disagreements = 0         # status reads in a row that contradict it
+        self.last_current: float | None = None   # the latest diode current reading, mA
         self.warmup_done: bool | None = None   # the laser's own flag (GS run code); None = unknown
         self.display_state = "OFF"             # the state shown to the user (and in the CSV)
         self.base_alarm_since: float | None = None   # monotonic time the alarm was first seen
@@ -880,7 +885,9 @@ class MainWindow(QMainWindow):
             widget.setEnabled(on)
         self.sim_menu.setEnabled(on and self.sim is not None)
         if not on:
-            self.emission = None
+            self.switched_on = None
+            self._on_off_disagreements = 0
+            self.last_current = None
             self.alarms = []
             self.alarms_unread = False
             self.warmup_done = None
@@ -901,11 +908,36 @@ class MainWindow(QMainWindow):
     # ======================================================================================
 
     def _laser_is_on(self) -> bool:
-        """On if LASER ON was the last acknowledged command; if we connected to a laser that
-        was already running (no command sent yet), on if the diode is drawing current."""
-        if self.emission is not None:
-            return self.emission
-        return self.chart.cur[-1] > DRAWING_CURRENT_MA if self.chart.cur else False
+        """Whether the laser is switched on (see self.switched_on). In the moment after
+        connecting, before the first status read, or if the laser's status doesn't say:
+        on if the diode is drawing current."""
+        if self.switched_on is not None:
+            return self.switched_on
+        return self.last_current is not None and self.last_current > DRAWING_CURRENT_MA
+
+    def _follow_laser_on_off(self, reported: bool | None) -> None:
+        """Take on/off from the laser's own status (each status read), so the state shown,
+        the shutdown guard and the "turn the laser off?" question stay right when the laser
+        was switched without this program knowing: it was already running at connect, LON
+        or LOFF was typed in the Console, an OK reply was lost, or the laser shut itself
+        down (the manual: a base-plate alarm lasting 2 minutes).
+
+        When the report contradicts a LASER ON / OFF the laser acknowledged, it is believed
+        only at the second status read in a row: how soon the status follows a command
+        hasn't been timed on the bench, and one read may have been taken mid-change."""
+        if reported is None or reported == self.switched_on:
+            self._on_off_disagreements = 0
+            return
+        if self.switched_on is not None:
+            self._on_off_disagreements += 1
+            if self._on_off_disagreements < 2:
+                return
+            self._log("The laser reports it is ON, though it was not switched on with the "
+                      "LASER ON button" if reported else
+                      "The laser reports it is OFF, though it was not switched off here "
+                      "(it shut itself down, or was switched off another way)", "warn")
+        self.switched_on = reported
+        self._on_off_disagreements = 0
 
     def _warming_up(self) -> bool:
         """On, and the laser reports its warm-up isn't done (GS run code 0; it changes exactly
@@ -984,10 +1016,11 @@ class MainWindow(QMainWindow):
         self.cur_label.setText(f"{cur:.1f} mA")
         self.pwr_label.setText(f"{pwr:.1f} mW")    # GP's resolution is 0.1 mW (bench)
         self.chart.add(t, cur, pwr)
+        self.last_current = cur
         # No power warning during warm-up: the laser steps its own setpoint then.
         self.monitor.update_sample(time.monotonic(), pwr, self.info.mode,
                                    self.info.pwr_setpoint,
-                                   self.emission is True and not self._warming_up())
+                                   self._laser_is_on() and not self._warming_up())
         self._refresh_alerts()
         was_stable = self.tracker.state == STABLE
         first_time = self.tracker.time_to_stable is None
@@ -1003,6 +1036,7 @@ class MainWindow(QMainWindow):
     def _on_status(self, status: dict) -> None:
         """The slower status read (every SLOW_POLL_S)."""
         self.last_status = status
+        self._follow_laser_on_off(status.get("laser_enabled"))
         self._update_mode(status.get("mode"), status.get("mode_value"))
         for key in ("ld_temp_sp", "wgp_temp_sp"):     # the laser retunes these while running
             if status.get(key) is not None:
@@ -1089,11 +1123,13 @@ class MainWindow(QMainWindow):
     def _on_acked(self, action: str, payload) -> None:
         """The laser acknowledged a control command (or it failed: action "failed")."""
         if action == "on":
-            self.emission = True
+            self.switched_on = True
+            self._on_off_disagreements = 0
             if self.warmup_done is not None:
                 self.warmup_done = False   # warm-up starts now; the next GS read confirms it
         elif action == "off":
-            self.emission = False
+            self.switched_on = False
+            self._on_off_disagreements = 0
         elif action == "mode":
             mode, value = payload
             self.info.mode = mode
