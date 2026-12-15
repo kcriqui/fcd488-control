@@ -838,8 +838,9 @@ class MainWindow(QMainWindow):
                                     "USB-serial adapter, then press ↻ next to the port list.")
             return
         baud = self.baud_combo.currentData()
-        self.settings.setValue("port", port)
-        self.settings.setValue("baud", baud)
+        if port != SIM_PORT:    # a simulator run must not replace the port auto-connect uses
+            self.settings.setValue("port", port)
+            self.settings.setValue("baud", baud)
         self._open_session_logs(port, baud)
         trace = self._write_trace
         if port == SIM_PORT:
