@@ -65,6 +65,15 @@ SLOW_POLL_S = 3.0             # status read interval (temperatures, alarms, mode
 # stopped answering is noticed within about 5-10 s; a single garbled reply is not.
 MAX_POLL_FAILURES = 5
 
+# LASER OFF is sent up to this many times until the laser answers OK. Repeating it is
+# harmless, and one lost or garbled reply must not leave the laser on.
+OFF_ATTEMPTS = 3
+OFF_NOT_CONFIRMED = (f"LASER OFF was not acknowledged ({OFF_ATTEMPTS} attempts). "
+                     "The laser may still be on.")
+# Added to a warning whenever contact ends without a confirmed LASER OFF.
+MAKE_SURE_IT_IS_OFF = ("To be sure it is off, open the interlock (HD15 pins 1-3) or switch "
+                       "off its power supply.")
+
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}     # chart history
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}   # seconds per poll
 
@@ -140,12 +149,16 @@ class LaserWorker(QThread):
         self.poll_interval = poll_interval      # may be changed while running
         self.jobs: queue.Queue = queue.Queue()
         self._running = True
+        self._off_before_closing = False
 
     def submit(self, action: str, *args) -> None:
         """Queue a job: "on", "off", ("mode", mode, value), ("raw", text) or "query"."""
         self.jobs.put((action, args))
 
-    def stop(self) -> None:
+    def stop(self, turn_off: bool = False) -> None:
+        """End the session. turn_off: switch the laser off first; if the laser doesn't
+        acknowledge that, the session closes with OFF_NOT_CONFIRMED as the reason."""
+        self._off_before_closing = turn_off
         self._running = False
 
     def run(self) -> None:
@@ -186,7 +199,9 @@ class LaserWorker(QThread):
                 # behind both reads.
                 if not due:
                     self.msleep(10)
-            self._run_jobs(laser)    # e.g. a LASER OFF queued just before disconnecting
+            self._run_jobs(laser)    # whatever was still queued
+            if self._off_before_closing and not reason and not self._laser_off(laser):
+                reason = OFF_NOT_CONFIRMED
         except Exception as e:       # the port didn't open, no reply at connect, ...
             if "exclusive" in str(e).lower() or "busy" in str(e).lower():
                 reason = ("The port is in use by another program (another FCD488 Control, "
@@ -212,8 +227,8 @@ class LaserWorker(QThread):
                     laser.laser_on()
                     self.acked.emit("on", None)
                 elif action == "off":
-                    laser.laser_off()
-                    self.acked.emit("off", None)
+                    if not self._laser_off(laser):
+                        self.acked.emit("failed", "off")
                 elif action == "mode":
                     laser.set_mode(*args)
                     self.acked.emit("mode", args)
@@ -231,6 +246,19 @@ class LaserWorker(QThread):
                 # (OSError) does end the session.
                 self.console.emit(f"{action}: {e}", "error")
                 self.acked.emit("failed", action)
+
+    def _laser_off(self, laser: FCD488) -> bool:
+        """Send LASER OFF until the laser acknowledges it (OFF_ATTEMPTS at most). True if it
+        did; each failed attempt is written to the Console."""
+        for attempt in range(1, OFF_ATTEMPTS + 1):
+            try:
+                laser.laser_off()
+            except (LinkError, LaserError) as e:
+                self.console.emit(f"LASER OFF, attempt {attempt} of {OFF_ATTEMPTS}: {e}", "error")
+            else:
+                self.acked.emit("off", None)
+                return True
+        return False
 
 
 # ==========================================================================================
@@ -360,7 +388,8 @@ class MainWindow(QMainWindow):
         self.is_connected = False
         self.sim: SimulatedFCD488 | None = None
         self._auto_connecting = False
-        self._close_after_disconnect = False
+        self._close_after_disconnect = False   # the window closes once the worker has ended
+        self._terminating = False              # the system is closing the app (SIGTERM/SIGHUP)
         # What we know about the laser
         self.info = LaserInfo()
         self.alarms: list[str] = []            # the alarms last read from the laser (GA)
@@ -822,9 +851,7 @@ class MainWindow(QMainWindow):
             if answer == QMessageBox.StandardButton.Cancel:
                 return False
             turn_off = answer == QMessageBox.StandardButton.Yes
-        if turn_off:
-            self.worker.submit("off")    # runs before the worker exits
-        self.worker.stop()
+        self.worker.stop(turn_off=turn_off)
         self.connect_btn.setEnabled(False)
         return True
 
@@ -850,6 +877,15 @@ class MainWindow(QMainWindow):
         self._mode_radio_changed()
 
     def _on_closed(self, reason: str) -> None:
+        """The worker has ended the session. reason: "" for a normal disconnect, else why
+        (the port didn't open, contact was lost, LASER OFF wasn't acknowledged)."""
+        # If the session ended with an error while the laser was on, nothing has switched
+        # it off: say so, because from here on this program can't see or control it.
+        left_on = bool(reason) and self._laser_is_on()
+        if left_on and reason != OFF_NOT_CONFIRMED:
+            reason += " The laser was on and may still be emitting."
+        if left_on:
+            reason += "\n\n" + MAKE_SURE_IT_IS_OFF
         self.worker = None
         self.sim = None
         self._set_connected(False)
@@ -864,7 +900,8 @@ class MainWindow(QMainWindow):
             self._log(reason, "error")
             self.link_label.setText("● Disconnected")
             self.link_label.setStyleSheet(f"color:{RED}; font-weight:bold")
-            QMessageBox.warning(self, APP_NAME, reason)
+            if not self._terminating:    # no pop-up when the system is closing the app
+                QMessageBox.warning(self, APP_NAME, reason)
         else:
             self.link_label.setText("Disconnected")
             self.link_label.setStyleSheet("")
@@ -873,7 +910,11 @@ class MainWindow(QMainWindow):
         self._session = None
         self._auto_connecting = False
         if self._close_after_disconnect:
-            self.close()
+            self._close_after_disconnect = False
+            # After an error the window stays open, so the warning isn't lost and the
+            # user can reconnect and try LASER OFF again; unless the system is closing us.
+            if not reason or self._terminating:
+                self.close()
 
     def _set_connected(self, on: bool) -> None:
         """Enable/disable the controls for the connection state; forget the laser's state
@@ -1125,7 +1166,11 @@ class MainWindow(QMainWindow):
                       f"{new[1]:g} {'mW' if mode == 'P' else 'mA'}", "info")
 
     def _on_acked(self, action: str, payload) -> None:
-        """The laser acknowledged a control command (or it failed: action "failed")."""
+        """The laser acknowledged a control command (or it failed: action "failed", with
+        the action that failed as the payload)."""
+        if action == "failed" and payload == "off":
+            QMessageBox.warning(self, APP_NAME, OFF_NOT_CONFIRMED + " Press LASER OFF again."
+                                "\n\n" + MAKE_SURE_IT_IS_OFF)
         if action == "on":
             self.switched_on = True
             self._on_off_disagreements = 0
@@ -1548,6 +1593,7 @@ class MainWindow(QMainWindow):
         """The system is terminating the app (SIGTERM/SIGHUP, e.g. a forced log-out):
         turn the laser off on the way out instead of leaving it running unattended."""
         self._log("Closed by the system: turning the laser off", "warn")
+        self._terminating = True
         if self.worker:
             self._disconnect(turn_off=True)
             self._close_after_disconnect = True
