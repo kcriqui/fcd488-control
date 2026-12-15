@@ -1,11 +1,14 @@
-"""Tests for fcd488_protocol, fcd488_monitoring and fcd488_simulator (no GUI, no hardware).
+"""Tests for fcd488_protocol, fcd488_monitoring, fcd488_history and fcd488_simulator (no GUI,
+no hardware).
 
 Run with:  python -m pytest  (or python test_fcd488_protocol.py)"""
 
 import math
 import time
 import unittest
+from array import array
 
+from fcd488_history import History, thin
 from fcd488_monitoring import (ALARM, OFF, RAMPING, SETTLING, STABLE, HealthMonitor,
                                StabilityCriteria, StabilityTracker, describe_alarm)
 from fcd488_protocol import (BLOCKED_COMMANDS, FCD488, LaserError, LinkError, clean_reply,
@@ -395,6 +398,84 @@ class StabilityTests(unittest.TestCase):
             tr.update_sample(time.monotonic(), laser.read_current(), laser.read_power(), "P", 20.0)
             time.sleep(0.1)
         self.assertEqual(tr.state, STABLE, tr.reasons)
+
+
+class HistoryTests(unittest.TestCase):
+    """The chart's memory: bounded, the newest readings exact, older ones as lows and highs."""
+
+    def fill(self, history, count, value=lambda i: 22.0):
+        for i in range(count):
+            history.append(float(i), value(i))      # one reading a second, from t = 0
+
+    def test_short_run_is_kept_as_read(self):
+        h = History(max_points=64)
+        self.fill(h, 64, value=lambda i: i * 0.5)
+        self.assertEqual(list(h.times), [float(i) for i in range(64)])
+        self.assertEqual(list(h.values), [i * 0.5 for i in range(64)])
+
+    def test_never_more_than_max_points(self):
+        h = History(max_points=64)
+        for i in range(5000):
+            h.append(float(i), 22.0)
+            self.assertLessEqual(len(h), 64)
+
+    def test_newest_half_is_exact(self):
+        h = History(max_points=64)
+        self.fill(h, 5000, value=lambda i: i % 7)
+        self.assertEqual(list(h.times[-32:]), [float(i) for i in range(4968, 5000)])
+        self.assertEqual(list(h.values[-32:]), [i % 7 for i in range(4968, 5000)])
+
+    def test_dropout_and_peak_survive_any_number_of_thinnings(self):
+        def value(i):
+            return 3.0 if i == 100 else 25.5 if i == 2000 else 22.0   # one reading each
+        h = History(max_points=64)
+        self.fill(h, 100_000, value)
+        self.assertGreater(h.spacing, 1000)                  # thinned many times over
+        self.assertEqual(min(h.values), 3.0)
+        self.assertEqual(max(h.values), 25.5)
+        # Their times are still right to within the overview's spacing.
+        self.assertAlmostEqual(h.times[h.values.index(3.0)], 100, delta=h.spacing)
+        self.assertAlmostEqual(h.times[h.values.index(25.5)], 2000, delta=h.spacing)
+
+    def test_overview_covers_the_whole_run_evenly(self):
+        h = History(max_points=64)
+        self.fill(h, 100_000, value=lambda i: i % 5)
+        times = list(h.times)
+        self.assertEqual(times, sorted(times))
+        self.assertLess(times[0], h.spacing)                 # still starts at the start
+        self.assertGreaterEqual(h.overview_len, 64 // 8)
+        # No hole in the old part: neighbouring points are never further apart than two
+        # groups of readings. (Thinning the oldest points again and again, without the
+        # even spacing, would leave the start of a long run with almost no points.)
+        steps = [b - a for a, b in zip(times, times[1:])]
+        self.assertLessEqual(max(steps), 2 * h.spacing)
+
+    def test_thin_keeps_lowest_and_highest_in_order(self):
+        times = array("d", range(8))
+        values = array("d", [5, 9, 1, 5,   7, 7, 7, 7])     # a dip after a peak; a flat group
+        kept_times, kept_values = thin(times, values, 4)
+        self.assertEqual(list(kept_times), [1, 2, 4, 7])     # flat group: its two ends
+        self.assertEqual(list(kept_values), [9, 1, 7, 7])
+
+    def test_thin_passes_over_missing_readings(self):
+        nan = math.nan
+        times = array("d", range(12))
+        values = array("d", [nan, 31.0, nan, 31.2,   nan, nan, 30.5, nan,   nan, nan, nan, nan])
+        kept_times, kept_values = thin(times, values, 4)
+        self.assertEqual(list(kept_times[:2]), [1, 3])       # lowest and highest reading
+        self.assertEqual(list(kept_values[:2]), [31.0, 31.2])
+        self.assertEqual(kept_times[3], 6)                   # a lone reading is kept,
+        self.assertEqual(kept_values[3], 30.5)
+        self.assertTrue(math.isnan(kept_values[2]))          # with the gap beside it
+        self.assertTrue(all(math.isnan(v) for v in kept_values[4:]))   # no readings: a gap
+
+    def test_clear(self):
+        h = History(max_points=64)
+        self.fill(h, 1000)
+        h.clear()
+        self.assertEqual((len(h), h.overview_len, h.spacing), (0, 0, 2))
+        h.append(5.0, 1.0)
+        self.assertEqual((list(h.times), list(h.values)), ([5.0], [1.0]))
 
 
 class QueryTests(unittest.TestCase):

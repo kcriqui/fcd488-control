@@ -3,6 +3,10 @@ plus an optional waveguide-temperature plot underneath on the same time axis.
 
 Both plots have fixed or computed ranges and no mouse zoom, so the view never jumps
 around while the laser is being watched.
+
+The readings are kept in History objects (fcd488_history.py), which never grow past
+MAX_POINTS points each: the latest readings exactly, older ones as an overview of their
+lows and highs. That bounds the memory and the work per redraw however long the run.
 """
 
 from __future__ import annotations
@@ -14,6 +18,8 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
+from fcd488_history import History
+
 CURRENT_COLOR = "#e8710a"
 POWER_COLOR = "#1a73e8"
 WGP_COLOR = "#188038"       # waveguide temperature
@@ -23,15 +29,36 @@ WGP_COLOR = "#188038"       # waveguide temperature
 POWER_MIN_SPAN_MW = 2.0
 
 
+def draw_as_segments(curve: pg.PlotDataItem) -> None:
+    """Have a thick solid curve painted as separate line segments, not as one path.
+    Painting a path, Qt works out where the path overlaps itself, and a dense curve (a long
+    window, where neighbouring readings share a pixel column) overlaps itself everywhere.
+    Measured offscreen with 5 Hz bench-like data: 0.24 s per redraw for the 1 h window and
+    1.3 s for "All" on a long run as paths, 0.02-0.03 s as segments. Every reading causes
+    a redraw, so as paths the window all but stopped responding. At 2 px wide the two look
+    the same. Not for dashed lines: each segment would start the dash pattern anew."""
+    curve.curve.setSegmentedLineMode("on")
+
+
+def as_arrays(history: History) -> tuple[np.ndarray, np.ndarray]:
+    """A history's times and values for pyqtgraph. Copies on purpose: a plot must not keep
+    hold of the history's own memory, which is rewritten when old readings are thinned
+    (and Python refuses to append to an array while something else is using it)."""
+    return np.array(history.times), np.array(history.values)
+
+
 class LiveChart(QWidget):
     """add() a current/power sample, add_temps() a waveguide reading; the chart redraws
-    itself unless paused. set_window() picks how much history is shown (None = all)."""
+    itself unless paused. set_window() picks how much history is shown (None = all: back
+    to the first reading since the start or Clear, see fcd488_history.py for how a long
+    run is kept)."""
 
     def __init__(self, current_max_ma: float = 850.0):
         super().__init__()
-        self.t: list[float] = []      # sample times (epoch seconds)
-        self.cur: list[float] = []    # diode current, mA
-        self.pwr: list[float] = []    # output power, mW
+        # Times are epoch seconds. Each series has its own: once old readings are thinned,
+        # the lows and highs kept for current and for power are at different times.
+        self.cur = History()          # diode current, mA
+        self.pwr = History()          # output power, mW
         self.window_s: float | None = 60
         self.paused = False
         self.cur_max = current_max_ma
@@ -72,6 +99,8 @@ class LiveChart(QWidget):
         self.curve_pwr.setDownsampling(auto=True, method="peak")
         self.power_view.addItem(self.curve_pwr)
         legend.addItem(self.curve_pwr, "Output power (mW)")
+        draw_as_segments(self.curve_cur)
+        draw_as_segments(self.curve_pwr)
 
         self._build_temp_plot()
         layout = QVBoxLayout(self)
@@ -85,8 +114,7 @@ class LiveChart(QWidget):
         (QSP field 2, which shows the laser's warm-up search, its per-power offset and its
         small steady-state dither; GWTS only shows the stored value). Diode and base-plate
         temperatures are watched and warned about instead of plotted."""
-        self.tt: list[float] = []     # times of the temperature readings
-        self.temps: dict[str, list[float]] = {"wgp": [], "wgp_sp": []}
+        self.temps = {"wgp": History(), "wgp_sp": History()}    # °C, one reading per status
         self.temp_plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
         plot = self.temp_plot.getPlotItem()
         plot.showGrid(x=True, y=True, alpha=0.25)
@@ -95,6 +123,13 @@ class LiveChart(QWidget):
         plot.setMenuEnabled(False)
         plot.hideButtons()
         plot.setXLink(self.plot.getPlotItem())
+        # As in the main plot: only what is in view is drawn, and where several readings
+        # share a pixel column, their lowest and highest. The scale fits what is in view
+        # (like the power axis), not the whole run: after a warm-up, where the waveguide
+        # moves by degrees, the steady hundredths of a degree would be a flat line.
+        plot.setClipToView(True)
+        plot.setDownsampling(auto=True, mode="peak")
+        plot.vb.setAutoVisible(y=True)
         plot.addLegend(offset=(10, 10))
         self.temp_curves = {
             "wgp": plot.plot(pen=pg.mkPen(WGP_COLOR, width=2), name="Waveguide",
@@ -102,6 +137,7 @@ class LiveChart(QWidget):
             "wgp_sp": plot.plot(pen=pg.mkPen(WGP_COLOR, width=1, style=Qt.PenStyle.DashLine),
                                 name="Waveguide setpoint (live)", connect="finite"),
         }
+        draw_as_segments(self.temp_curves["wgp"])
         self.temp_plot.hide()
 
     def set_temps_visible(self, on: bool) -> None:
@@ -127,24 +163,22 @@ class LiveChart(QWidget):
     # ---- data ----------------------------------------------------------------------------
 
     def add(self, t: float, cur: float, pwr: float) -> None:
-        self.t.append(t)
-        self.cur.append(cur)
-        self.pwr.append(pwr)
+        self.cur.append(t, cur)
+        self.pwr.append(t, pwr)
         if not self.paused:
             self.redraw()
 
     def add_temps(self, t: float, values: dict) -> None:
         """values: 'wgp' and 'wgp_sp' in °C (None where not read; drawn as a gap)."""
-        self.tt.append(t)
-        for key, series in self.temps.items():
+        for key, history in self.temps.items():
             value = values.get(key)
-            series.append(np.nan if value is None else value)
+            history.append(t, math.nan if value is None else value)
         if not self.paused:
             self.redraw()
 
     def clear(self) -> None:
-        for series in (self.t, self.cur, self.pwr, self.tt, *self.temps.values()):
-            series.clear()
+        for history in (self.cur, self.pwr, *self.temps.values()):
+            history.clear()
         self.set_current_max(self.cur_max)
         self.redraw()
 
@@ -160,26 +194,27 @@ class LiveChart(QWidget):
             self.redraw()
 
     def redraw(self) -> None:
-        t = np.asarray(self.t)
-        self.curve_cur.setData(t, np.asarray(self.cur))
-        self.curve_pwr.setData(t, np.asarray(self.pwr))
-        tt = np.asarray(self.tt)
+        self.curve_cur.setData(*as_arrays(self.cur))
+        t, pwr = as_arrays(self.pwr)
+        self.curve_pwr.setData(t, pwr)
         for key, curve in self.temp_curves.items():
-            curve.setData(tt, np.asarray(self.temps[key], dtype=float))
-        if not self.t:
+            curve.setData(*as_arrays(self.temps[key]))
+        if not len(self.pwr):
             return
         main = self.plot.getPlotItem()
-        now = self.t[-1]
+        now = t[-1]
         if self.window_s is None:
-            main.setXRange(self.t[0], max(now, self.t[0] + 1), padding=0.01)
+            # Current and power are read together, but their oldest points can differ a
+            # little once the history has been thinned: start at the earlier one.
+            start = min(self.cur.times[0], t[0])
+            main.setXRange(start, max(now, start + 1), padding=0.01)
         else:
             main.setXRange(now - self.window_s, now, padding=0)
-        self._range_power(t)
+        self._range_power(t, pwr)
 
-    def _range_power(self, t: np.ndarray) -> None:
+    def _range_power(self, t: np.ndarray, pwr: np.ndarray) -> None:
         """Fit the power axis to the visible data, but never shorter than POWER_MIN_SPAN_MW
         and never below 0 mW."""
-        pwr = np.asarray(self.pwr, dtype=float)
         start = t[0] if self.window_s is None else t[-1] - self.window_s
         visible = pwr[(t >= start) & np.isfinite(pwr)]
         if visible.size == 0:
