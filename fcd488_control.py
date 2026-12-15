@@ -50,6 +50,9 @@ SLOW_POLL_S = 3.0
 MAX_POLL_FAILURES = 5
 CURRENT_COLOR = "#e8710a"
 POWER_COLOR = "#1a73e8"
+# The power axis spans at least this much, so the laser's 0.1 mW readback steps (21.9/22.0)
+# stay small wiggles instead of filling the chart as spikes.
+POWER_MIN_SPAN_MW = 2.0
 WGP_COLOR = "#188038"       # temperature plot: waveguide (left axis)
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}
@@ -228,6 +231,7 @@ class LiveChart(QWidget):
         p1.getAxis("right").setGrid(False)  # grid follows the left (current) axis only
         self.vb2.setXLink(p1)
         self.vb2.setLimits(yMin=0)        # power never goes below 0 mW
+        self.vb2.disableAutoRange(axis=pg.ViewBox.YAxis)   # ranged in redraw (minimum span)
         p1.vb.sigResized.connect(self._sync_views)
 
         legend = p1.addLegend(offset=(10, 10))
@@ -323,7 +327,6 @@ class LiveChart(QWidget):
             self.plot.getPlotItem().removeItem(m)
         self.markers.clear()
         self.set_current_max(self.cur_max)
-        self.vb2.enableAutoRange(y=True)
         self.redraw()
 
     def set_window(self, seconds: float | None) -> None:
@@ -350,6 +353,24 @@ class LiveChart(QWidget):
             p1.setXRange(self.t[0], max(now, self.t[0] + 1), padding=0.01)
         else:
             p1.setXRange(now - self.window_s, now, padding=0)
+        self._range_power(t)
+
+    def _range_power(self, t: np.ndarray) -> None:
+        """Fit the power axis to the visible data, but never narrower than POWER_MIN_SPAN_MW
+        and never below 0 mW."""
+        pwr = np.asarray(self.pwr, dtype=float)
+        start = t[0] if self.window_s is None else t[-1] - self.window_s
+        visible = pwr[(t >= start) & np.isfinite(pwr)]
+        if visible.size == 0:
+            return
+        lo, hi = float(visible.min()), float(visible.max())
+        span = max(hi - lo, POWER_MIN_SPAN_MW)
+        mid = (lo + hi) / 2
+        lo, hi = mid - span / 2, mid + span / 2
+        if lo < 0:
+            lo, hi = 0.0, hi - lo
+        pad = 0.05 * (hi - lo)
+        self.vb2.setYRange(max(0.0, lo - pad), hi + pad, padding=0)
 
 
 # --------------------------------------------------------------------------
@@ -1170,7 +1191,7 @@ class MainWindow(QMainWindow):
         i = self.info
         if power:
             self.setpoint_spin.setRange(0.0, i.pwr_limit)
-            self.setpoint_spin.setDecimals(1)        # GPS reports 0.1 mW; finer is untested
+            self.setpoint_spin.setDecimals(2)        # SM P 21.95 accepted (bench 2026-12-15)
             self.setpoint_spin.setSingleStep(0.5)
             self.setpoint_spin.setValue(i.pwr_setpoint)
             self.setpoint_title.setText("Setpoint (mW)")
