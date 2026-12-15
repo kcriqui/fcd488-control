@@ -1041,8 +1041,6 @@ class MainWindow(QMainWindow):
             tts = self.tracker.time_to_stable
             text = f"Stable after {fmt_duration(tts)}" if first_stable else "Stable again"
             self._log(text, "info")    # Console only: chart markers removed (Kevin, 2026-12-15)
-        elif before == OFF and state != OFF:
-            self.chart.add_marker(t, "Output on", STATE_COLORS[RAMPING])
         self._show_state(t)
         if self.csv_writer:
             s = self.last_status
