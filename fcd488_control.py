@@ -908,7 +908,12 @@ class MainWindow(QMainWindow):
             reason += " The laser was on and may still be emitting."
         if left_on:
             reason += "\n\n" + MAKE_SURE_IT_IS_OFF
-        self.worker = None
+        # "closed" is the last thing the worker's run() does, but its thread may not have
+        # ended yet. Wait for it before letting go of the object: Qt aborts the program if
+        # a QThread is destroyed while its thread is still running.
+        worker, self.worker = self.worker, None
+        if worker is not None:
+            worker.wait()
         self.sim = None
         self._set_connected(False)
         self._stop_csv_logging()
@@ -1641,7 +1646,16 @@ class MainWindow(QMainWindow):
             self._close_after_disconnect = True
         else:
             self.close()
-        QTimer.singleShot(5000, QApplication.quit)   # don't hang if the laser doesn't answer
+        QTimer.singleShot(5000, self._quit_now)   # don't hang if the laser doesn't answer
+
+    def _quit_now(self) -> None:
+        """Quit although the worker hasn't finished (only after terminate_safely's 5 s).
+        It is told to stop and given a moment, for the reason given in _on_closed."""
+        worker = self.worker
+        if worker is not None:
+            worker.stop()
+            worker.wait(2000)
+        QApplication.quit()
 
 
 def install_session_handlers(app: QApplication, window: MainWindow) -> None:
