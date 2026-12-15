@@ -41,6 +41,52 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(parse_alarms("CUR; INTERLOCK"), ["CUR", "INTERLOCK"])
         self.assertEqual(parse_alarms(""), [])
         self.assertEqual(parse_alarms("NONE"), [])
+        self.assertEqual(parse_alarms(" OK"), [])     # what the bench lasers answer
+
+    def test_alarm_text_containing_error_is_an_alarm(self):
+        self.assertEqual(parse_alarms("CUR; SUPPLY_ERROR"), ["CUR", "SUPPLY_ERROR"])
+        for reply in ("ERROR: SYNTAX", "SYNTAX", "INTERNAL_ERROR"):
+            with self.assertRaises(LaserError):
+                parse_alarms(reply)
+
+
+class StatusReadTests(unittest.TestCase):
+    """read_status must survive single bad replies, and give up quickly on a dead link."""
+
+    class Transport(SimTransport):
+        """A simulator link where chosen commands answer differently, or not at all."""
+
+        def __init__(self, replies: dict):
+            super().__init__(SimulatedFCD488(warmup_s=0.0, echo=False))
+            self.replies = replies
+            self.sent: list[str] = []
+
+        def transact(self, command: str) -> str:
+            self.sent.append(command)
+            if command not in self.replies:
+                return super().transact(command)
+            if self.replies[command] is None:
+                raise LinkError(f"no reply to {command!r}")
+            return self.replies[command]
+
+    def test_rejected_alarm_read_keeps_the_rest(self):
+        status = FCD488(self.Transport({"GA": "ERROR: SYNTAX"})).read_status()
+        self.assertIsNone(status["alarms"])
+        self.assertIsNotNone(status["base_temp"])
+        self.assertEqual(status["mode"], "P")
+        self.assertIsNotNone(status["qsp"])
+
+    def test_one_silent_command_is_tolerated(self):
+        status = FCD488(self.Transport({"GLT": None, "GA": None})).read_status()
+        self.assertIsNone(status["ld_temp"])
+        self.assertIsNone(status["alarms"])
+        self.assertIsNotNone(status["wgp_temp"])
+
+    def test_dead_link_gives_up_after_two_commands(self):
+        transport = self.Transport({command: None for command in ("GBT", "GLT", "GWT")})
+        with self.assertRaises(LinkError):
+            FCD488(transport).read_status()
+        self.assertEqual(transport.sent, ["GBT", "GLT"])
 
 
 class SimulatorTests(unittest.TestCase):

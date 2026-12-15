@@ -45,8 +45,8 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 
 from fcd488_chart import CURRENT_COLOR, POWER_COLOR, LiveChart
 from fcd488_monitoring import (BASE_ALARM_SHUTDOWN_S, OFF, STABLE, HealthMonitor,
-                               StabilityCriteria, StabilityTracker, describe_alarm,
-                               is_base_plate_alarm)
+                               HealthWarning, StabilityCriteria, StabilityTracker,
+                               describe_alarm, is_base_plate_alarm)
 from fcd488_protocol import (BAUD_RATES, BLOCKED_COMMANDS, DEFAULT_BAUD, EOL, FCD488,
                              LaserError, LaserInfo, LinkError, SerialTransport, decode_query,
                              probe_port)
@@ -60,7 +60,10 @@ SUPPORT_EMAIL = "support@starlightphotonics.com"
 
 SIM_PORT = "Simulator"        # the port list's entry for the built-in simulator
 SLOW_POLL_S = 3.0             # status read interval (temperatures, alarms, mode, GS, QSP)
-MAX_POLL_FAILURES = 5         # consecutive failed polls before giving up on the link
+# The link counts as lost after this many failed reads in a row, of the current/power poll
+# or of the status read (each counted on its own). One timeout is 1 s, so a laser that has
+# stopped answering is noticed within about 5-10 s; a single garbled reply is not.
+MAX_POLL_FAILURES = 5
 
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}     # chart history
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}   # seconds per poll
@@ -71,6 +74,12 @@ STATE_COLORS = {"OFF": GREY, "WARMUP": "#1a73e8", "CURRENT": "#9334e6",
 
 # Bench: GC reads 0.0-0.2 mA with the laser off, so "drawing current" means above this.
 DRAWING_CURRENT_MA = 1.0
+
+# Shown with the warnings while GET_ALARM can't be read.
+ALARMS_UNREAD_WARNING = HealthWarning(
+    "alarms", "Alarms could not be read",
+    "The laser gave no usable reply to GET_ALARM, so the alarms shown are the last ones "
+    "read. Send GA in the Console to see what the laser answers.")
 
 
 # ==========================================================================================
@@ -147,25 +156,36 @@ class LaserWorker(QThread):
             laser = FCD488(transport)
             self.connected.emit(laser.init_session(self.require_identity))
             next_fast = next_slow = 0.0
-            failures = 0
+            # Failed reads in a row. The two reads are counted separately: with one shared
+            # counter, every good current/power poll would wipe out a status read that
+            # fails each time, and that would never be noticed.
+            failures = {"sample": 0, "status": 0}
             while self._running:
                 self._run_jobs(laser)
                 now = time.monotonic()
+                # The status read goes first when both are due: at 5 Hz the current/power
+                # poll is due again as soon as it has finished, and would starve it.
+                due = ("status" if now >= next_slow else
+                       "sample" if now >= next_fast else None)
                 try:
-                    if now >= next_fast:
+                    if due == "sample":
                         next_fast = now + self.poll_interval
                         self.sample.emit(time.time(), laser.read_current(), laser.read_power())
-                        failures = 0
-                    if now >= next_slow:
+                    elif due == "status":
                         next_slow = now + SLOW_POLL_S
                         self.status.emit(laser.read_status())
+                    if due:
+                        failures[due] = 0
                 except (LinkError, LaserError) as e:
-                    failures += 1
-                    self.console.emit(f"poll: {e}", "warn")
-                    if failures >= MAX_POLL_FAILURES:
+                    failures[due] += 1
+                    self.console.emit(f"{due} read: {e}", "warn")
+                    if failures[due] >= MAX_POLL_FAILURES:
                         reason = "Lost contact with the laser (no replies)."
                         break
-                self.msleep(10)
+                # One read per pass, so queued commands (LASER OFF above all) never wait
+                # behind both reads.
+                if not due:
+                    self.msleep(10)
             self._run_jobs(laser)    # e.g. a LASER OFF queued just before disconnecting
         except Exception as e:       # the port didn't open, no reply at connect, ...
             if "exclusive" in str(e).lower() or "busy" in str(e).lower():
@@ -339,7 +359,8 @@ class MainWindow(QMainWindow):
         self._close_after_disconnect = False
         # What we know about the laser
         self.info = LaserInfo()
-        self.alarms: list[str] = []
+        self.alarms: list[str] = []            # the alarms last read from the laser (GA)
+        self.alarms_unread = False             # the latest GA got no usable reply
         self.last_status: dict = {}
         self.emission: bool | None = None      # last acknowledged LASER ON / OFF
         self.warmup_done: bool | None = None   # the laser's own flag (GS run code); None = unknown
@@ -861,6 +882,7 @@ class MainWindow(QMainWindow):
         if not on:
             self.emission = None
             self.alarms = []
+            self.alarms_unread = False
             self.warmup_done = None
             self.display_state = "OFF"
             self.status_labels["interlock"].setText("—")
@@ -991,7 +1013,11 @@ class MainWindow(QMainWindow):
                         else self.info.wgp_temp_sp)
         self.chart.add_temps(time.time(), {"wgp": status.get("wgp_temp"),
                                            "wgp_sp": wgp_setpoint})
-        self.alarms = status["alarms"]
+        # A status read without a usable GA reply keeps the alarms last read, and says so
+        # (_refresh_alerts): showing "none" would claim something that wasn't checked.
+        self.alarms_unread = status["alarms"] is None
+        if not self.alarms_unread:
+            self.alarms = status["alarms"]
         self._show_status_values(status, wgp_setpoint)
 
         warmup_done = status.get("warmup_done")
@@ -1092,6 +1118,8 @@ class MainWindow(QMainWindow):
         warnings = self.monitor.active if self.is_connected else []
         if any(is_base_plate_alarm(a.code) for a in alarms):
             warnings = [w for w in warnings if w.key != "base"]  # the laser's alarm says it already
+        if self.alarms_unread and self.is_connected:
+            warnings = [ALARMS_UNREAD_WARNING, *warnings]
         self._show_alert_rows(alarms, warnings)
         self._log_alert_changes(alarms, warnings)
 
@@ -1141,9 +1169,13 @@ class MainWindow(QMainWindow):
                 labels[key].setStyleSheet("")
                 labels[key].setToolTip("")
             return
-        labels["alarms"].setText(", ".join(a.title for a in alarms) or "none")
+        alarm_text = ", ".join(a.title for a in alarms) or "none"
+        if self.alarms_unread:
+            alarm_text = f"not read (last read: {alarm_text})"
+        labels["alarms"].setText(alarm_text)
         labels["alarms"].setStyleSheet(f"color:{RED}; font-weight:bold" if alarms
-                                       else f"color:{GREEN}")
+                                       else f"color:{AMBER}; font-weight:bold"
+                                       if self.alarms_unread else f"color:{GREEN}")
         labels["alarms"].setToolTip("\n\n".join(f"{a.code}: {a.detail}" for a in alarms))
         labels["warnings"].setText(", ".join(w.title for w in warnings) or "none")
         labels["warnings"].setStyleSheet(f"color:{AMBER}; font-weight:bold" if warnings
@@ -1422,7 +1454,7 @@ class MainWindow(QMainWindow):
             info.pwr_setpoint if info.mode == "P" else info.cur_setpoint,
             status.get("base_temp"), status.get("ld_temp"), status.get("wgp_temp"),
             status.get("wgp_target"),
-            " ".join(status.get("alarms", [])),
+            " ".join(self.alarms) + (" (not read)" if self.alarms_unread else ""),
             "; ".join(w.title for w in self.monitor.active),
             self.display_state, status.get("query_raw"), status.get("gs_raw"),
             status.get("qsp_raw")])

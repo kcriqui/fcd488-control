@@ -285,7 +285,7 @@ class SimulatedFCD488:
             if command == "GWTC":
                 return f"{305 + random.gauss(0, 2):.1f} mA"
             if command == "GA":
-                return "; ".join(self._alarms())
+                return "; ".join(self._alarms()) or "OK"    # bench: " OK" with no alarms
             if command == "GV":
                 return "Ver 0.80 (simulator)"
             if command == "GOH":

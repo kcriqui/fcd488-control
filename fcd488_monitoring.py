@@ -76,7 +76,7 @@ def is_base_plate_alarm(code: str) -> bool:
 
 @dataclass(frozen=True)
 class HealthWarning:
-    key: str        # "power", "base", "ld_temp" or "wgp_temp"
+    key: str        # "power", "base", "ld_temp", "wgp_temp" (or "alarms", from the GUI)
     title: str
     detail: str
 

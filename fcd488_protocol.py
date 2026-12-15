@@ -133,8 +133,16 @@ def parse_alarms(reply: str) -> list[str]:
     """GET_ALARM (GA) -> list of alarm codes, e.g. 'CUR; INTERLOCK' -> ['CUR', 'INTERLOCK'].
 
     With no alarms the bench lasers answer ' OK' (with a leading space). An empty reply,
-    'NONE' or 'NO ALARM' are treated the same, in case other firmware says so."""
-    check_error(reply)
+    'NONE' or 'NO ALARM' are treated the same, in case other firmware says so.
+
+    Only a reply that is an error message as a whole raises LaserError ("ERROR: SYNTAX", or
+    one of the manual's bare error words). check_error() isn't used here, because it looks
+    for those words anywhere in the reply: an alarm code that merely contained "ERROR"
+    would then be taken for a rejected command, and the alarm would never be shown. Only
+    CUR and INTERLOCK are documented alarm codes, so other texts must be expected."""
+    text = reply.strip().upper()
+    if text.startswith("ERROR") or text in ERROR_TOKENS:
+        raise LaserError(reply)
     items = [a.strip().upper() for a in re.split(r"[;,\n]", reply)]
     return [a for a in items if a and a not in ("NONE", "OK", "NO ALARM", "NO_ALARM")]
 
@@ -487,6 +495,11 @@ class LaserInfo:
     wgp_temp_sp: float | None = None   # GWTS, °C: the stored value; see QSP for the live one
 
 
+# read_status() gives up once this many status commands in a row get no reply at all, so
+# a dead link costs 2 timeouts per status read and not one for each of its 13 commands.
+STATUS_SILENT_LIMIT = 2
+
+
 class FCD488:
     """The laser's commands as Python methods. Not thread safe: use it from one thread
     (the GUI's worker thread owns it)."""
@@ -564,8 +577,35 @@ class FCD488:
         wgp_temp_sp (°C), alarms (list), mode and mode_value (from GM), the raw QUERY, GS
         and QSP replies (query_raw, gs_raw, qsp_raw, logged to the CSV), and decoded from
         them: gs, warmup_done, qsp, wgp_target (the live waveguide setpoint, °C).
-        A value that couldn't be read is None."""
+
+        A value that couldn't be read is None, alarms included: one missing or odd reply
+        must not cost the rest of the status (the GUI says so when the alarms weren't
+        read). LinkError is raised only when the laser has stopped answering altogether
+        (STATUS_SILENT_LIMIT commands in a row with no reply)."""
         status: dict = {}
+        silent: list[str] = []    # the latest commands in a row that got no reply
+
+        def ask(command: str) -> str | None:
+            """The reply to one command, or None if the laser stayed silent."""
+            try:
+                reply = self.transport.transact(command)
+            except LinkError:
+                silent.append(command)
+                if len(silent) >= STATUS_SILENT_LIMIT:
+                    raise LinkError(f"no reply to {', '.join(silent)}") from None
+                return None
+            silent.clear()
+            return reply
+
+        def parsed(parse, reply: str | None):
+            """parse(reply), or None if there was no reply or it couldn't be understood."""
+            if reply is None:
+                return None
+            try:
+                return parse(reply)
+            except (LaserError, LinkError):
+                return None
+
         # Bench resolutions: GBT moves in ~0.53 °C steps (a coarse sensor); GLT and GWT in
         # 0.01 °C. With the laser off the TECs are idle (0 mA) and every temperature sits at
         # room temperature, far from its setpoint: the TECs only start at LASER ON.
@@ -576,23 +616,14 @@ class FCD488:
                              ("wgp_temp", "GWT"), ("ld_tec", "GLTC"),
                              ("wgp_tec", "GWTC"), ("ld_temp_sp", "GLTS"),
                              ("wgp_temp_sp", "GWTS")):
-            try:
-                status[key] = self.read_number(command)
-            except (LaserError, LinkError):
-                status[key] = None
-        status["alarms"] = parse_alarms(self.transport.transact("GA"))
+            status[key] = parsed(parse_number, ask(command))
+        status["alarms"] = parsed(parse_alarms, ask("GA"))
         # The mode is re-read because GM changes by itself. Bench, laser 1: after each power-up
         # it answered "MODE: I 469.20 mA" with the laser off; after LASER ON, with no SET_MODE
         # sent, it held constant power and answered "MODE: P 22.00 mW".
-        try:
-            status["mode"], status["mode_value"] = parse_mode(self.transport.transact("GM"))
-        except (LaserError, LinkError):
-            status["mode"], status["mode_value"] = None, None
+        status["mode"], status["mode_value"] = parsed(parse_mode, ask("GM")) or (None, None)
         for key, command in (("query_raw", "QUERY"), ("gs_raw", "GS"), ("qsp_raw", "QSP")):
-            try:
-                status[key] = self.transport.transact(command)
-            except (LaserError, LinkError):
-                status[key] = None
+            status[key] = ask(command)
         status["gs"] = parse_gs(status["gs_raw"]) if status["gs_raw"] else None
         status["warmup_done"] = warmup_done(status["gs"])
         status["qsp"] = parse_qsp(status["qsp_raw"]) if status["qsp_raw"] else None
