@@ -10,6 +10,10 @@ For the laser's commands, wiring and specifications, see the **FCD488 User's Man
 
 ## Running
 
+On Linux, run `./run.sh` (options are passed on, e.g. `./run.sh --simulator`). The first run sets up a private Python environment in `.venv` and installs the packages; later runs start straight away. It needs `python3-venv`, and on Mint/Ubuntu `libxcb-cursor0` for Qt. To use the serial port without `sudo`, add yourself to the `dialout` group and log in again.
+
+Anywhere else:
+
 ```
 pip install -r requirements.txt
 python fcd488_control.py
@@ -96,6 +100,7 @@ Still open:
 - `fcd488_protocol.py`: the serial link, reply parsing, the laser's status replies and the `FCD488` driver. No GUI dependencies.
 - `fcd488_monitoring.py`: alarm descriptions, the warnings this tool works out, and the Stable check. No GUI dependencies.
 - `fcd488_simulator.py`: a simulated laser for development and tests (`--simulator`, `--selftest`).
+- `run.sh`: starts the program on Linux, setting up `.venv` on the first run.
 - `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
 - `tools/`: bench experiment scripts used during development (they switch the laser on and off; close the GUI first, and run them only with the output into a power sensor).
 - `test_fcd488_protocol.py`: unit tests for the modules without a GUI (`python test_fcd488_protocol.py`).
