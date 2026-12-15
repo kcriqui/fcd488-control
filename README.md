@@ -89,11 +89,14 @@ Still open:
 
 ## Files
 
-- `fcd488_control.py`: the GUI (PySide6 + pyqtgraph).
-- `fcd488_protocol.py`: serial transport, reply parsing, the `FCD488` driver and the simulator. It has no GUI dependencies.
+- `fcd488_control.py`: the main window and the worker thread that owns the serial port (PySide6).
+- `fcd488_chart.py`: the live chart (pyqtgraph).
+- `fcd488_protocol.py`: the serial link, reply parsing, the laser's status replies and the `FCD488` driver. No GUI dependencies.
+- `fcd488_monitoring.py`: alarm descriptions, the warnings this tool works out, and the Stable check. No GUI dependencies.
+- `fcd488_simulator.py`: a simulated laser for development and tests (`--simulator`, `--selftest`).
 - `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
 - `tools/`: bench experiment scripts used during development (they switch the laser on and off; close the GUI first, and run them only with the output into a power sensor).
-- `test_fcd488_protocol.py`: unit tests (`python test_fcd488_protocol.py`).
+- `test_fcd488_protocol.py`: unit tests for the modules without a GUI (`python test_fcd488_protocol.py`).
 
 ## License
 

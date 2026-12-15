@@ -1,8 +1,13 @@
-"""Bench experiment: log the QSP reply alongside the normal readbacks while the laser is
-switched on, stepped through power and current setpoints and switched off, to work out what
-QSP's seven numbers are. Switches the laser on and off and changes its mode: run it only with the output into a
-power sensor and the operator's OK. Sends only reads plus LON / LOFF / SM; restores the stored setpoints at the end
-and always tries LOFF on the way out.
+"""Bench experiment (2026-12-14): work out what QSP's seven numbers are.
+
+Logs the QSP reply next to the ordinary readbacks while the laser is switched on, stepped
+through power setpoints (15, 10, 22 mW) and current setpoints, and switched off. The
+findings are written up at QSP in fcd488_protocol.py.
+
+SAFETY: this switches the laser on and off and changes its mode. Run it only with the
+output into a power sensor (or a beam dump) and the operator's OK, and close the GUI first
+(the port is opened exclusively). It sends only reads plus LON, LOFF and SM, restores the
+stored setpoints at the end, and always tries LOFF on the way out.
 
     python tools/qsp_experiment.py [/dev/ttyUSB0]
 
@@ -18,8 +23,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fcd488_protocol import (FCD488, LaserError, LinkError, SerialTransport,  # noqa: E402
-                             parse_gs, parse_mode)
+from fcd488_protocol import (RUN_POWER_MODE, FCD488, LaserError, LinkError,  # noqa: E402
+                             SerialTransport, parse_gs, parse_mode)
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyUSB0"
 LOGS = Path(__file__).resolve().parent.parent / "logs"
@@ -46,7 +51,7 @@ def note(text: str) -> None:
 
 def num(cmd: str):
     try:
-        return laser._num(cmd)
+        return laser.read_number(cmd)
     except (LaserError, LinkError, ValueError):
         return None
 
@@ -101,9 +106,9 @@ try:
 
     phase = "warmup"
     command("LON")
-    deadline = time.monotonic() + 1200   # a cold start can take several minutes
+    deadline = time.monotonic() + 1200   # a cold start takes ~85 s; allow plenty
     while time.monotonic() < deadline:
-        if log_for(3)["run_code"] == 5:
+        if log_for(3)["run_code"] == RUN_POWER_MODE:
             break
     phase = "stable 22mW"
     row22 = log_for(60)

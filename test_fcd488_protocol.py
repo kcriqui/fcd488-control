@@ -1,15 +1,17 @@
-"""Tests for fcd488_protocol. Run with:  python -m pytest  (or python test_fcd488_protocol.py)"""
+"""Tests for fcd488_protocol, fcd488_monitoring and fcd488_simulator (no GUI, no hardware).
+
+Run with:  python -m pytest  (or python test_fcd488_protocol.py)"""
 
 import math
 import time
 import unittest
 
-from fcd488_protocol import (parse_qsp, ALARM, FCD488, OFF, RAMPING, SETTLING, STABLE,
-                             HealthMonitor, LaserError, LinkError,
-                             SimTransport, SimulatedFCD488, StabilityCriteria,
-                             StabilityTracker, clean_reply, decode_query,
-                             describe_alarm, laser_ready, parse_alarms, parse_gs, parse_mode,
-                             parse_number)
+from fcd488_monitoring import (ALARM, OFF, RAMPING, SETTLING, STABLE, HealthMonitor,
+                               StabilityCriteria, StabilityTracker, describe_alarm)
+from fcd488_protocol import (FCD488, LaserError, LinkError, clean_reply, decode_query,
+                             parse_alarms, parse_gs, parse_mode, parse_number, parse_qsp,
+                             warmup_done)
+from fcd488_simulator import SimTransport, SimulatedFCD488
 
 
 class ParsingTests(unittest.TestCase):
@@ -60,8 +62,8 @@ class SimulatorTests(unittest.TestCase):
         time.sleep(0.05)
         for _ in range(3):  # let the 0.6 s servo settle
             time.sleep(1.2)
-            self.laser.power()
-        self.assertAlmostEqual(self.laser.power(), 15, delta=0.5)
+            self.laser.read_power()
+        self.assertAlmostEqual(self.laser.read_power(), 15, delta=0.5)
 
     def test_current_mode_and_limits(self):
         self.laser.set_mode("I", 450)
@@ -73,7 +75,7 @@ class SimulatorTests(unittest.TestCase):
 
     def test_interlock(self):
         self.sim.interlock_closed = False
-        self.assertIn("INTERLOCK", self.laser.status()["alarms"])
+        self.assertIn("INTERLOCK", self.laser.read_status()["alarms"])
         with self.assertRaises(LaserError):
             self.laser.laser_on()
 
@@ -81,7 +83,7 @@ class SimulatorTests(unittest.TestCase):
         laser = FCD488(SimTransport(SimulatedFCD488(warmup_s=60)))
         with self.assertRaises(LinkError):
             laser.laser_on()
-        self.assertGreaterEqual(laser.current(), 0)  # passive reads still work
+        self.assertGreaterEqual(laser.read_current(), 0)  # passive reads still work
 
     def test_long_and_short_names(self):
         self.assertEqual(self.laser.raw("GET_PWR_LIM"), self.laser.raw("GPL"))
@@ -131,7 +133,7 @@ class QspTests(unittest.TestCase):
 
     def test_status_reads_live_waveguide_target(self):
         laser = FCD488(SimTransport(SimulatedFCD488(warmup_s=0)))
-        s = laser.status()
+        s = laser.read_status()
         self.assertIsNotNone(s["qsp"])
         self.assertAlmostEqual(s["wgp_target"], 31.06, delta=0.02)
 
@@ -147,28 +149,28 @@ class GetStatusTests(unittest.TestCase):
         g = parse_gs(self.READY)
         self.assertEqual(g["wgp_temp_sp"], 45.86)
         self.assertEqual(g["power"], 22.0)
-        self.assertTrue(laser_ready(g))
-        self.assertFalse(laser_ready(parse_gs(self.WARMING)))
+        self.assertTrue(warmup_done(g))
+        self.assertFalse(warmup_done(parse_gs(self.WARMING)))
 
     def test_current_mode_counts_as_warmed_up(self):
         # Same laser after SM I 450 (code 2)
         g = parse_gs("20.00;20.00;45.86;45.87;20.87;22.00;21.37;450.00;456.90;-170.0;539.21;"
                      "2633;30;1;2;360;1;0;142.95;850.00;25;10")
-        self.assertTrue(laser_ready(g))
+        self.assertTrue(warmup_done(g))
 
     def test_not_a_gs_reply(self):
         self.assertIsNone(parse_gs("ERROR: SYNTAX"))
-        self.assertIsNone(laser_ready(parse_gs("1;2;3")))
+        self.assertIsNone(warmup_done(parse_gs("1;2;3")))
 
     def test_simulator_becomes_ready(self):
         sim = SimulatedFCD488(warmup_s=0.0, startup_tau_s=0.5)   # ready 0.75 s after output
         laser = FCD488(SimTransport(sim))
         laser.laser_on()
         time.sleep(0.05)
-        laser.current()
-        self.assertFalse(laser.status()["ready"])               # a status read takes ~0.15 s
+        laser.read_current()
+        self.assertFalse(laser.read_status()["warmup_done"])               # a status read takes ~0.15 s
         time.sleep(0.8)
-        self.assertTrue(laser.status()["ready"])
+        self.assertTrue(laser.read_status()["warmup_done"])
 
 
 class HealthMonitorTests(unittest.TestCase):
@@ -230,8 +232,6 @@ class HealthMonitorTests(unittest.TestCase):
 
 
 class StabilityTests(unittest.TestCase):
-    TEMPS_OK = {"ld_temp": 20.0, "wgp_temp": 31.06, "alarms": []}
-
     def run_seq(self, tracker, start, stop, power, current=550.0, step=0.5, sp=20.0, mode="P"):
         t = start
         while t <= stop:
@@ -243,7 +243,7 @@ class StabilityTests(unittest.TestCase):
 
     def test_startup_sequence(self):
         tr = StabilityTracker()
-        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        tr.update_alarms([])
         self.assertEqual(self.run_seq(tr, 0, 2, 0.0), OFF)
         self.assertEqual(self.run_seq(tr, 2.5, 4, 8.0), RAMPING)
         self.assertEqual(self.run_seq(tr, 4.5, 20, 20.0), SETTLING)   # window not full
@@ -253,13 +253,13 @@ class StabilityTests(unittest.TestCase):
 
     def test_current_fluctuation_ignored_by_default(self):
         tr = StabilityTracker()
-        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        tr.update_alarms([])
         wobble = lambda t: 550 + 15 * math.sin(t)                     # ±15 mA
         self.assertEqual(self.run_seq(tr, 0, 40, 20.0, current=wobble), STABLE)
 
     def test_current_trend_check_when_enabled(self):
         tr = StabilityTracker(StabilityCriteria(current_slope_ma_min=2.0))
-        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        tr.update_alarms([])
         falling = lambda t: 800 - 0.5 * t                              # -30 mA/min
         self.assertEqual(self.run_seq(tr, 0, 40, 20.0, current=falling), SETTLING)
         self.assertTrue(any("current drifting" in r for r in tr.reasons))
@@ -267,24 +267,24 @@ class StabilityTests(unittest.TestCase):
     def test_temperatures_do_not_block_stable(self):
         # Stable depends on the output only.
         tr = StabilityTracker()
-        tr.update_status({"ld_temp": 20.0, "wgp_temp": 45.86, "alarms": []}, 20.0, 44.24)
+        tr.update_alarms([])   # temperatures are not passed in at all
         self.assertEqual(self.run_seq(tr, 0, 40, 20.0), STABLE)
 
     def test_noise_blocks_stable(self):
         tr = StabilityTracker()
-        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        tr.update_alarms([])
         noisy = lambda t: 20.0 + (0.3 if int(t * 2) % 2 else -0.3)     # 1.5% RMS
         self.assertEqual(self.run_seq(tr, 0, 40, noisy), SETTLING)
         self.assertTrue(any("noise" in r for r in tr.reasons))
 
     def test_hysteresis_and_alarm(self):
         tr = StabilityTracker()
-        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        tr.update_alarms([])
         self.run_seq(tr, 0, 40, 20.0)
         self.assertEqual(self.run_seq(tr, 40.5, 42, 20.3), STABLE)    # 1.5% stays inside 2x band
-        tr.update_status({**self.TEMPS_OK, "alarms": ["CUR"]}, 20.0, 31.06)
+        tr.update_alarms(["CUR"])
         self.assertEqual(self.run_seq(tr, 42.5, 43, 20.0), ALARM)
-        tr.update_status(self.TEMPS_OK, 20.0, 31.06)
+        tr.update_alarms([])
         self.assertEqual(self.run_seq(tr, 43.5, 60, 20.0), SETTLING)  # fresh 30 s hold needed
         self.assertEqual(self.run_seq(tr, 60.5, 75, 20.0), STABLE)
         self.assertAlmostEqual(tr.time_to_stable, 30.0, delta=1.0)    # first-time value kept
@@ -296,8 +296,8 @@ class StabilityTests(unittest.TestCase):
         tr = StabilityTracker(StabilityCriteria(window_s=3.0))
         start = time.monotonic()
         while time.monotonic() - start < 12 and tr.state != STABLE:
-            tr.update_status(laser.status(), 20.0, 31.06)
-            tr.update_sample(time.monotonic(), laser.current(), laser.power(), "P", 20.0)
+            tr.update_alarms(laser.read_status()["alarms"])
+            tr.update_sample(time.monotonic(), laser.read_current(), laser.read_power(), "P", 20.0)
             time.sleep(0.1)
         self.assertEqual(tr.state, STABLE, tr.reasons)
 

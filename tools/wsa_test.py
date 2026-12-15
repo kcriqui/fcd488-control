@@ -1,7 +1,14 @@
-"""Bench experiment: read GP, GC and QSP as fast as the link allows to see whether QSP field 2 (the live
-waveguide target) stops moving whenever QSP shows (wsaoff). Switches the laser on and off
-and steps the power: run it only with the output into a power sensor. Sends only reads plus LON / LOFF / SM P; leaves the
-power setpoint at 22 mW and always tries LOFF on the way out.
+"""Bench experiment (2026-12-14): what does QSP's (wsaon)/(wsaoff) tag mean?
+
+Reads GP, GC and QSP as fast as the link allows (about every 0.2 s) through a warm-up,
+a long hold at 22 mW and a series of power steps, to see whether QSP field 2 (the live
+waveguide target) stops moving whenever the tag says wsaoff. The findings are written up at
+QSP in fcd488_protocol.py.
+
+SAFETY: this switches the laser on and off and steps the power. Run it only with the output
+into a power sensor (or a beam dump) and the operator's OK, and close the GUI first. It
+sends only reads plus LON, LOFF and SM P, leaves the power setpoint at 22 mW, and always
+tries LOFF on the way out.
 
     python tools/wsa_test.py [/dev/ttyUSB0] [hold_minutes]
 
@@ -17,7 +24,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fcd488_protocol import FCD488, LaserError, LinkError, SerialTransport, parse_gs  # noqa: E402
+from fcd488_protocol import (RUN_POWER_MODE, FCD488, LaserError, LinkError,  # noqa: E402
+                             SerialTransport, parse_gs)
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyUSB0"
 HOLD_MIN = float(sys.argv[2]) if len(sys.argv) > 2 else 10
@@ -42,11 +50,11 @@ def note(text: str) -> None:
 
 def fast_sample() -> tuple[float | None, float | None, list[str], str]:
     try:
-        gp = laser._num("GP")
+        gp = laser.read_number("GP")
     except (LaserError, LinkError, ValueError):
         gp = None
     try:
-        gc = laser._num("GC")
+        gc = laser.read_number("GC")
     except (LaserError, LinkError, ValueError):
         gc = None
     raw = laser.raw("QSP")
@@ -90,7 +98,7 @@ try:
     phase = "warmup"
     command("LON")
     deadline = time.monotonic() + 1200
-    while time.monotonic() < deadline and run_code() != 5:
+    while time.monotonic() < deadline and run_code() != RUN_POWER_MODE:
         run_for(3)
     note(f"warm-up done, run code {run_code()}")
 

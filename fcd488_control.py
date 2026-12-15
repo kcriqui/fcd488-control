@@ -1,16 +1,28 @@
-"""FCD488 Control - GUI for JDSU FCD488 / FCD488FC blue lasers over RS-232.
+"""FCD488 Control: a GUI for JDSU / Lumentum FCD488 and FCD488FC 488 nm lasers over RS-232.
 
 Run:  python fcd488_control.py            (or "FCD488 Control.exe")
       ... --selftest   runs the built-in simulator for ~12 s, writes logs, exits
       ... --simulator  adds "Simulator (no hardware)" to the port list, plus a
                        Simulator menu (for development; hidden otherwise)
+
+How it fits together
+--------------------
+* LaserWorker (a QThread) owns the serial port. It polls current and power at the chosen
+  rate and the rest of the status every SLOW_POLL_S, and runs the user's commands from a
+  queue between polls, so a console command can never interleave with a poll. It reports
+  back through Qt signals, which arrive in the GUI thread.
+* MainWindow shows the readings, decides the state shown to the user (_show_state), keeps
+  the logs and stops the computer from shutting down while the laser is on.
+* The laser itself is described in fcd488_protocol.py (commands, replies, what was learned
+  on the bench); alarms, warnings and the Stable check are in fcd488_monitoring.py; the
+  chart in fcd488_chart.py; the simulator in fcd488_simulator.py.
+
 Every connection writes a console log and a raw serial trace to the logs folder.
 """
 
 from __future__ import annotations
 
 import csv
-import math
 import platform
 import queue
 import re
@@ -21,109 +33,106 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
-                               QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-                               QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                               QMainWindow, QMessageBox, QPlainTextEdit,
-                               QPushButton, QRadioButton, QScrollArea, QSplitter,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+                               QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QPushButton, QRadioButton,
+                               QScrollArea, QSplitter, QVBoxLayout, QWidget)
 
-from fcd488_protocol import (BAUD_RATES, BLOCKED_COMMANDS, DEFAULT_BAUD, FCD488,
-                             HealthMonitor, LaserError, LaserInfo, LinkError,
-                             SerialTransport, SimTransport, SimulatedFCD488,
-                             StabilityCriteria, StabilityTracker, decode_query,
-                             describe_alarm)
-from fcd488_protocol import ALARM, OFF, RAMPING, SETTLING, STABLE
-import fcd488_protocol
+from fcd488_chart import CURRENT_COLOR, POWER_COLOR, LiveChart
+from fcd488_monitoring import (BASE_ALARM_SHUTDOWN_S, OFF, STABLE, HealthMonitor,
+                               StabilityCriteria, StabilityTracker, describe_alarm,
+                               is_base_plate_alarm)
+from fcd488_protocol import (BAUD_RATES, BLOCKED_COMMANDS, DEFAULT_BAUD, EOL, FCD488,
+                             LaserError, LaserInfo, LinkError, SerialTransport, decode_query,
+                             probe_port)
+from fcd488_simulator import SimTransport, SimulatedFCD488
 from shutdown_guard import ShutdownGuard
-from fcd488_protocol import probe_port
 
 APP_NAME = "FCD488 Control"
 APP_VERSION = "1.0-beta (2026-10-03)"
 COMPANY = "Starlight Photonics"
 SUPPORT_EMAIL = "support@starlightphotonics.com"
-SIM_PORT = "Simulator"
-SLOW_POLL_S = 3.0
-MAX_POLL_FAILURES = 5
-CURRENT_COLOR = "#e8710a"
-POWER_COLOR = "#1a73e8"
-# The power axis spans at least this much, so the laser's 0.1 mW readback steps (21.9/22.0)
-# stay small wiggles instead of filling the chart as spikes.
-POWER_MIN_SPAN_MW = 2.0
-WGP_COLOR = "#188038"       # temperature plot: waveguide (left axis)
-WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}
-POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}
-BASE_ALARM_SHUTDOWN_S = 120   # manual: base-plate alarm lasting > 2 min shuts the laser down
-RED, AMBER, GREEN = "#c5221f", "#b06000", "#1e8e3e"
-STATE_COLORS = {OFF: "#5f6368", RAMPING: "#1a73e8", SETTLING: AMBER, STABLE: GREEN, ALARM: RED}
-DISPLAY_COLORS = {"OFF": "#5f6368", "WARMUP": "#1a73e8", "CURRENT": "#9334e6",
-                  "SETTLING": AMBER, "STABLE": GREEN, "FAULT": RED}
+
+SIM_PORT = "Simulator"        # the port list's entry for the built-in simulator
+SLOW_POLL_S = 3.0             # status read interval (temperatures, alarms, mode, GS, QSP)
+MAX_POLL_FAILURES = 5         # consecutive failed polls before giving up on the link
+
+WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}     # chart history
+POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}   # seconds per poll
+
+RED, AMBER, GREEN, GREY = "#c5221f", "#b06000", "#1e8e3e", "#5f6368"
+STATE_COLORS = {"OFF": GREY, "WARMUP": "#1a73e8", "CURRENT": "#9334e6",
+                "SETTLING": AMBER, "STABLE": GREEN, "FAULT": RED}
+
+# Bench: GC reads 0.0-0.2 mA with the laser off, so "drawing current" means above this.
+DRAWING_CURRENT_MA = 1.0
 
 
-# --------------------------------------------------------------------------
+# ==========================================================================================
 # Log files
-# --------------------------------------------------------------------------
+# ==========================================================================================
 
 def log_dir() -> Path:
     """'logs' next to the exe (or script); Documents if that isn't writable."""
     base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
-    for d in (base / "logs", Path.home() / "Documents" / "FCD488 Control logs"):
+    for folder in (base / "logs", Path.home() / "Documents" / "FCD488 Control logs"):
         try:
-            d.mkdir(parents=True, exist_ok=True)
-            probe = d / ".write_test"
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / ".write_test"
             probe.write_text("ok")
             probe.unlink()
-            return d
+            return folder
         except OSError:
             continue
     return Path.cwd()
 
 
 class SessionLog:
-    """Append-only text log usable from any thread."""
+    """An append-only text log that any thread may write to."""
 
     def __init__(self, path: Path):
         self.path = path
-        self._f = open(path, "w", encoding="utf-8", buffering=1)
+        self._file = open(path, "w", encoding="utf-8", buffering=1)
         self._lock = threading.Lock()
 
     def write(self, line: str) -> None:
         with self._lock:
-            if self._f:
-                self._f.write(line + "\n")
+            if self._file:
+                self._file.write(line + "\n")
 
     def close(self) -> None:
         with self._lock:
-            if self._f:
-                self._f.close()
-                self._f = None
+            if self._file:
+                self._file.close()
+                self._file = None
 
 
-# --------------------------------------------------------------------------
-# Worker thread: owns the serial link, polls, runs queued commands
-# --------------------------------------------------------------------------
+# ==========================================================================================
+# The worker thread: owns the serial link, polls, runs queued commands
+# ==========================================================================================
 
 class LaserWorker(QThread):
-    connected = Signal(object)                # LaserInfo
+    connected = Signal(object)                # LaserInfo, once the laser has answered
     sample = Signal(float, float, float)      # epoch time, current mA, power mW
-    status = Signal(object)                   # dict from FCD488.status()
-    acked = Signal(str, object)               # action, payload
-    console = Signal(str, str)                # text, kind: cmd/reply/warn/error
-    closed = Signal(str)                      # reason ("" = normal)
+    status = Signal(object)                   # dict from FCD488.read_status()
+    acked = Signal(str, object)               # action ("on", "off", "mode", "failed"), payload
+    console = Signal(str, str)                # text, kind: cmd / reply / info / warn / error
+    closed = Signal(str)                      # why the link closed ("" = normal disconnect)
 
     def __init__(self, make_transport, poll_interval: float, require_identity: bool = False):
         super().__init__()
-        self.make_transport = make_transport
+        self.make_transport = make_transport    # called in the thread: opens the port
         self.require_identity = require_identity
-        self.poll_interval = poll_interval
+        self.poll_interval = poll_interval      # may be changed while running
         self.jobs: queue.Queue = queue.Queue()
         self._running = True
 
     def submit(self, action: str, *args) -> None:
+        """Queue a job: "on", "off", ("mode", mode, value), ("raw", text) or "query"."""
         self.jobs.put((action, args))
 
     def stop(self) -> None:
@@ -139,16 +148,16 @@ class LaserWorker(QThread):
             next_fast = next_slow = 0.0
             failures = 0
             while self._running:
-                self._drain_jobs(laser)
+                self._run_jobs(laser)
                 now = time.monotonic()
                 try:
                     if now >= next_fast:
                         next_fast = now + self.poll_interval
-                        self.sample.emit(time.time(), laser.current(), laser.power())
+                        self.sample.emit(time.time(), laser.read_current(), laser.read_power())
                         failures = 0
                     if now >= next_slow:
                         next_slow = now + SLOW_POLL_S
-                        self.status.emit(laser.status())
+                        self.status.emit(laser.read_status())
                 except (LinkError, LaserError) as e:
                     failures += 1
                     self.console.emit(f"poll: {e}", "warn")
@@ -156,11 +165,11 @@ class LaserWorker(QThread):
                         reason = "Lost contact with the laser (no replies)."
                         break
                 self.msleep(10)
-            self._drain_jobs(laser)  # e.g. a final LASER_OFF
-        except Exception as e:  # serial open failures, no reply at connect, ...
+            self._run_jobs(laser)    # e.g. a LASER OFF queued just before disconnecting
+        except Exception as e:       # the port didn't open, no reply at connect, ...
             if "exclusive" in str(e).lower() or "busy" in str(e).lower():
-                reason = "The port is in use by another program (another FCD488 Control, " \
-                         "a terminal or a bench script). Close it, then connect again."
+                reason = ("The port is in use by another program (another FCD488 Control, "
+                          "a terminal or a bench script). Close it, then connect again.")
             else:
                 reason = f"{type(e).__name__}: {e}"
         finally:
@@ -171,7 +180,7 @@ class LaserWorker(QThread):
                     pass
             self.closed.emit(reason)
 
-    def _drain_jobs(self, laser: FCD488) -> None:
+    def _run_jobs(self, laser: FCD488) -> None:
         while True:
             try:
                 action, args = self.jobs.get_nowait()
@@ -192,217 +201,62 @@ class LaserWorker(QThread):
                 elif action == "query":
                     reply = laser.raw("QUERY")
                     self.console.emit(reply, "reply")
-                    self.console.emit("Decoded (UNVERIFIED: Table 10 scaling, ok=0/bad=1 assumed):\n"
-                                      + "\n".join(decode_query(reply)), "info")
+                    self.console.emit("Decoded (UNVERIFIED: Table 10 scaling, ok=0/bad=1 "
+                                      "assumed):\n" + "\n".join(decode_query(reply)), "info")
             except (LinkError, LaserError) as e:
                 self.console.emit(f"{action}: {e}", "error")
                 self.acked.emit("failed", action)
 
 
-# --------------------------------------------------------------------------
-# Live chart: diode current (left axis) and output power (right axis)
-# --------------------------------------------------------------------------
-
-class LiveChart(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.t: list[float] = []
-        self.cur: list[float] = []
-        self.pwr: list[float] = []
-        self.window_s: float | None = 60
-        self.paused = False
-        self.cur_max = LaserInfo.cur_limit   # left axis is fixed at 0..Imax (GCL)
-
-        self.plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
-        p1 = self.plot.getPlotItem()
-        p1.showGrid(x=True, y=True, alpha=0.25)
-        p1.setLabel("left", "Diode current (mA)", color=CURRENT_COLOR)
-        p1.setLabel("right", "Output power (mW)", color=POWER_COLOR)
-        p1.setLabel("bottom", "Time")
-        p1.setMouseEnabled(x=False, y=False)   # fixed scales: no mouse zoom/pan
-        p1.setMenuEnabled(False)               # its 'View All' would re-autoscale
-        p1.hideButtons()                       # the corner 'A' autoscale button
-        p1.setClipToView(True)
-        p1.setDownsampling(auto=True, mode="peak")
-        p1.vb.setAutoVisible(y=True)
-
-        # Second view box for the power trace, sharing the x axis.
-        self.vb2 = pg.ViewBox()
-        self.vb2.setMouseEnabled(x=False, y=False)
-        self.vb2.setMenuEnabled(False)
-        self.vb2.setAutoVisible(y=True)
-        p1.showAxis("right")
-        p1.scene().addItem(self.vb2)
-        p1.getAxis("right").linkToView(self.vb2)
-        p1.getAxis("right").setGrid(False)  # grid follows the left (current) axis only
-        self.vb2.setXLink(p1)
-        self.vb2.setLimits(yMin=0)        # power never goes below 0 mW
-        self.vb2.disableAutoRange(axis=pg.ViewBox.YAxis)   # ranged in redraw (minimum span)
-        p1.vb.sigResized.connect(self._sync_views)
-
-        legend = p1.addLegend(offset=(10, 10))
-        self.curve_cur = p1.plot(pen=pg.mkPen(CURRENT_COLOR, width=2),
-                                 name="Diode current (mA)")
-        self.curve_pwr = pg.PlotDataItem(pen=pg.mkPen(POWER_COLOR, width=2))
-        self.curve_pwr.setClipToView(True)
-        self.curve_pwr.setDownsampling(auto=True, method="peak")
-        self.vb2.addItem(self.curve_pwr)
-        legend.addItem(self.curve_pwr, "Output power (mW)")
-
-        self.markers: list[pg.InfiniteLine] = []
-
-        self._build_temp_plot()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.plot, 3)
-        layout.addWidget(self.temp_plot, 2)
-        self.set_current_max(self.cur_max)
-
-    def _build_temp_plot(self) -> None:
-        """Optional plot under the main one: the waveguide temperature and its live setpoint
-        (QSP field 2, which follows the laser's warm-up search, power feed-forward and dither;
-        GWTS only shows the stored value). Diode and base plate are warned about, not plotted."""
-        self.tt: list[float] = []
-        self.temps: dict[str, list[float]] = {k: [] for k in ("wgp", "wgp_sp")}
-        self.temp_plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
-        p = self.temp_plot.getPlotItem()
-        p.showGrid(x=True, y=True, alpha=0.25)
-        p.setLabel("left", "Waveguide (°C)", color=WGP_COLOR)
-        p.setMouseEnabled(x=False, y=False)
-        p.setMenuEnabled(False)
-        p.hideButtons()
-        p.setXLink(self.plot.getPlotItem())
-        p.addLegend(offset=(10, 10))
-        self.temp_curves = {
-            "wgp": p.plot(pen=pg.mkPen(WGP_COLOR, width=2), name="Waveguide", connect="finite"),
-            "wgp_sp": p.plot(pen=pg.mkPen(WGP_COLOR, width=1, style=Qt.PenStyle.DashLine),
-                             name="Waveguide setpoint (live)", connect="finite"),
-        }
-        self.temp_plot.hide()
-
-    def set_temps_visible(self, on: bool) -> None:
-        self.temp_plot.setVisible(on)
-
-    def add_temps(self, t: float, values: dict) -> None:
-        """values: wgp, wgp_sp in °C (None if not read)."""
-        self.tt.append(t)
-        for key, series in self.temps.items():
-            v = values.get(key)
-            series.append(np.nan if v is None else v)
-        if not self.paused:
-            self.redraw()
-
-    def set_current_max(self, ma: float) -> None:
-        """Fix the current axis at 0 up to the current limit rounded up to the next 100 mA
-        (850 -> 900), so the start-up peak, which reaches ~858 mA, stays in view."""
-        self.cur_max = ma
-        top = (math.floor(ma / 100) + 1) * 100
-        vb = self.plot.getPlotItem().vb
-        vb.setLimits(yMin=0)
-        vb.disableAutoRange(axis=pg.ViewBox.YAxis)
-        vb.setYRange(0, top, padding=0)
-
-    def add_marker(self, t: float, text: str, color: str) -> None:
-        line = pg.InfiniteLine(pos=t, angle=90, movable=False,
-                               pen=pg.mkPen(color, width=1.5, style=Qt.PenStyle.DashLine),
-                               label=text, labelOpts={"position": 0.92, "color": color,
-                                                      "fill": (255, 255, 255, 200)})
-        self.plot.getPlotItem().addItem(line, ignoreBounds=True)
-        self.markers.append(line)
-
-    def _sync_views(self) -> None:
-        vb1 = self.plot.getPlotItem().vb
-        self.vb2.setGeometry(vb1.sceneBoundingRect())
-        self.vb2.linkedViewChanged(vb1, self.vb2.XAxis)
-
-    def add(self, t: float, cur: float, pwr: float) -> None:
-        self.t.append(t)
-        self.cur.append(cur)
-        self.pwr.append(pwr)
-        if not self.paused:
-            self.redraw()
-
-    def clear(self) -> None:
-        self.t.clear()
-        self.cur.clear()
-        self.pwr.clear()
-        self.tt.clear()
-        for series in self.temps.values():
-            series.clear()
-        for m in self.markers:
-            self.plot.getPlotItem().removeItem(m)
-        self.markers.clear()
-        self.set_current_max(self.cur_max)
-        self.redraw()
-
-    def set_window(self, seconds: float | None) -> None:
-        self.window_s = seconds
-        self.redraw()
-
-    def set_paused(self, paused: bool) -> None:
-        self.paused = paused
-        if not paused:
-            self.redraw()
-
-    def redraw(self) -> None:
-        t = np.asarray(self.t)
-        self.curve_cur.setData(t, np.asarray(self.cur))
-        self.curve_pwr.setData(t, np.asarray(self.pwr))
-        tt = np.asarray(self.tt)
-        for key, curve in self.temp_curves.items():
-            curve.setData(tt, np.asarray(self.temps[key], dtype=float))
-        if not self.t:
-            return
-        p1 = self.plot.getPlotItem()
-        now = self.t[-1]
-        if self.window_s is None:
-            p1.setXRange(self.t[0], max(now, self.t[0] + 1), padding=0.01)
-        else:
-            p1.setXRange(now - self.window_s, now, padding=0)
-        self._range_power(t)
-
-    def _range_power(self, t: np.ndarray) -> None:
-        """Fit the power axis to the visible data, but never narrower than POWER_MIN_SPAN_MW
-        and never below 0 mW."""
-        pwr = np.asarray(self.pwr, dtype=float)
-        start = t[0] if self.window_s is None else t[-1] - self.window_s
-        visible = pwr[(t >= start) & np.isfinite(pwr)]
-        if visible.size == 0:
-            return
-        lo, hi = float(visible.min()), float(visible.max())
-        span = max(hi - lo, POWER_MIN_SPAN_MW)
-        mid = (lo + hi) / 2
-        lo, hi = mid - span / 2, mid + span / 2
-        if lo < 0:
-            lo, hi = 0.0, hi - lo
-        pad = 0.05 * (hi - lo)
-        self.vb2.setYRange(max(0.0, lo - pad), hi + pad, padding=0)
-
-
-# --------------------------------------------------------------------------
-# Main window
-# --------------------------------------------------------------------------
+# ==========================================================================================
+# Small widgets and helpers
+# ==========================================================================================
 
 def big_label(text: str = "—", size: int = 20) -> QLabel:
-    lbl = QLabel(text)
-    f = QFont()
-    f.setPointSize(size)
-    f.setBold(True)
-    lbl.setFont(f)
-    return lbl
+    label = QLabel(text)
+    font = QFont()
+    font.setPointSize(size)
+    font.setBold(True)
+    label.setFont(font)
+    return label
 
 
 def fmt_duration(seconds: float | None) -> str:
+    """75 -> '1:15'."""
     if seconds is None:
         return "—"
     s = int(round(seconds))
     return f"{s // 60}:{s % 60:02d}"
 
 
-class CriteriaDialog(QDialog):
-    """Edit the thresholds used for the Ramping/Settling/Stable indicator."""
+def port_sort_key(port) -> tuple:
+    """USB-serial adapters first, then other ports, each in natural order (COM2 before COM10)."""
+    usb = port.vid is not None or "USB" in f"{port.device} {port.description} {port.hwid}".upper()
+    natural = [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", port.device)]
+    return (not usb, natural)
 
-    FIELDS = (  # name, label, min, max, step, decimals, suffix
+
+class NoWheelDoubleSpinBox(QDoubleSpinBox):
+    """A spin box the mouse wheel can't change: scrolling the panel must never move a laser
+    setpoint. The wheel scrolls the panel instead."""
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+    def textFromValue(self, value: float) -> str:
+        """No padded zeros: 22 -> '22.0', 21.95 -> '21.95' (decimals() is the maximum)."""
+        text = f"{value:.{self.decimals()}f}"
+        if "." in text:
+            text = text.rstrip("0")
+            if text.endswith("."):
+                text += "0"
+        return text
+
+
+class CriteriaDialog(QDialog):
+    """Settings > Stability criteria: the thresholds for calling the output Stable."""
+
+    FIELDS = (  # attribute, label, min, max, step, decimals, suffix
         ("window_s", "Hold time", 5, 900, 5, 0, " s"),
         ("power_band_pct", "Power within setpoint ±", 0.1, 10, 0.1, 1, " %"),
         ("power_noise_pct", "Power noise below", 0.05, 5, 0.05, 2, " % RMS"),
@@ -419,11 +273,11 @@ class CriteriaDialog(QDialog):
         note.setWordWrap(True)
         form.addRow(note)
         self.spins = {}
-        for name, label, lo, hi, step, dec, suffix in self.FIELDS:
+        for name, label, lo, hi, step, decimals, suffix in self.FIELDS:
             spin = QDoubleSpinBox()
             spin.setRange(lo, hi)
             spin.setSingleStep(step)
-            spin.setDecimals(dec)
+            spin.setDecimals(decimals)
             spin.setSuffix(suffix)
             spin.setValue(getattr(criteria, name))
             self.spins[name] = spin
@@ -445,95 +299,85 @@ class CriteriaDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(
-            self._defaults)
+            self._restore_defaults)
         form.addRow(buttons)
 
-    def _defaults(self) -> None:
-        d = StabilityCriteria()
+    def _restore_defaults(self) -> None:
+        defaults = StabilityCriteria()
         for name, spin in self.spins.items():
-            spin.setValue(getattr(d, name))
-        self.slope_check.setChecked(d.current_slope_ma_min > 0)
+            spin.setValue(getattr(defaults, name))
+        self.slope_check.setChecked(defaults.current_slope_ma_min > 0)
 
     def criteria(self) -> StabilityCriteria:
-        c = StabilityCriteria(**{n: s.value() for n, s in self.spins.items()})
-        c.current_slope_ma_min = self.slope_spin.value() if self.slope_check.isChecked() else 0.0
-        return c
+        criteria = StabilityCriteria(**{name: spin.value() for name, spin in self.spins.items()})
+        criteria.current_slope_ma_min = (self.slope_spin.value() if self.slope_check.isChecked()
+                                         else 0.0)
+        return criteria
 
 
-class NoWheelDoubleSpinBox(QDoubleSpinBox):
-    """A spin box the mouse wheel can't change: scrolling the panel must never move a
-    laser setpoint. The wheel scrolls the panel instead."""
-
-    def wheelEvent(self, event) -> None:
-        event.ignore()
-
-    def textFromValue(self, value: float) -> str:
-        """No padded zeros: 22 -> '22.0', 21.95 -> '21.95' (decimals() is the maximum)."""
-        text = f"{value:.{self.decimals()}f}"
-        if "." in text:
-            text = text.rstrip("0")
-            if text.endswith("."):
-                text += "0"
-        return text
-
-
-def port_sort_key(p) -> tuple:
-    """USB-serial adapters first, then other ports, each in natural order (COM2 before COM10)."""
-    usb = p.vid is not None or "USB" in f"{p.device} {p.description} {p.hwid}".upper()
-    natural = [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.device)]
-    return (not usb, natural)
-
+# ==========================================================================================
+# The main window
+# ==========================================================================================
 
 class MainWindow(QMainWindow):
     def __init__(self, simulator: bool = False):
         super().__init__()
         self.simulator = simulator   # --simulator / --selftest: offer the built-in simulator
         self.setWindowTitle(f"{APP_NAME}  {APP_VERSION}")
-        # Fit small laptop screens (e.g. 1920x1080 at 150% scaling) instead of
-        # running off the bottom of the screen.
-        avail = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1280, avail.width()), min(820, avail.height() - 40))
-        self.settings = QSettings("Starlight Photonics", APP_NAME)
+        # Fit small laptop screens (e.g. 1920x1080 at 150 % scaling) instead of running off
+        # the bottom of the screen.
+        available = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1280, available.width()), min(820, available.height() - 40))
+        self.settings = QSettings(COMPANY, APP_NAME)
 
+        # The connection
         self.worker: LaserWorker | None = None
         self.is_connected = False
         self.sim: SimulatedFCD488 | None = None
+        self._auto_connecting = False
+        self._close_after_disconnect = False
+        # What we know about the laser
         self.info = LaserInfo()
         self.alarms: list[str] = []
         self.last_status: dict = {}
-        self.emission: bool | None = None
-        self.laser_ready: bool | None = None   # the laser's own warm-up-done flag (GS)
-        self.display_state = "OFF"
-        self.csv_file = None
-        self.csv_writer = None
-        self.history: list[str] = []
-        self.history_pos = 0
-        self._close_after_disconnect = False
-        self._auto_connecting = False
-        self.shutdown_guard = ShutdownGuard(self, APP_NAME)
-        self.shutdown_guard.note.connect(lambda text: self._log(text, "info"))
+        self.emission: bool | None = None      # last acknowledged LASER ON / OFF
+        self.warmup_done: bool | None = None   # the laser's own flag (GS run code); None = unknown
+        self.display_state = "OFF"             # the state shown to the user (and in the CSV)
+        self.base_alarm_since: float | None = None   # monotonic time the alarm was first seen
         self.monitor = HealthMonitor()
         self.tracker = StabilityTracker(self._load_criteria())
+        # Logs and console
+        self.csv_file = None
+        self.csv_writer = None
         self.console_log: SessionLog | None = None
         self.serial_log: SessionLog | None = None
-        self.base_alarm_since: float | None = None   # monotonic time first seen
+        self.history: list[str] = []           # console command history (Up / Down)
+        self.history_pos = 0
+        # While the laser is on, the computer may not shut down, log out or sleep.
+        self.shutdown_guard = ShutdownGuard(self, APP_NAME)
+        self.shutdown_guard.note.connect(lambda text: self._log(text, "info"))
 
         self._build_ui()
         self._refresh_ports()
         self._set_connected(False)
 
-    # ---------------- UI construction ----------------
+    # ======================================================================================
+    # Building the window
+    # ======================================================================================
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
         root.addLayout(self._build_connection_bar())
-        self.banner = QLabel()
+        self.banner = QLabel()    # red/amber box listing alarms and warnings
         self.banner.setWordWrap(True)
         self.banner.setTextFormat(Qt.TextFormat.RichText)
         self.banner.setFrameShape(QFrame.Shape.StyledPanel)
         self.banner.hide()
         root.addWidget(self.banner)
+        # Ticks the base-plate shutdown countdown. Because it runs Python code every second,
+        # it also lets Python's signal handlers run (see install_session_handlers).
         self.banner_timer = QTimer(self)
         self.banner_timer.timeout.connect(self._refresh_alerts)
         self.banner_timer.start(1000)
@@ -556,11 +400,16 @@ class MainWindow(QMainWindow):
         split.setSizes([320, 960])
         root.addWidget(split, 1)
 
+        self._build_menus()
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._laser_off,
+                  context=Qt.ShortcutContext.ApplicationShortcut)
+
+    def _build_menus(self) -> None:
         self._build_sim_menu()
         settings_menu = self.menuBar().addMenu("S&ettings")
-        crit = QAction("Stability criteria…", self)
-        crit.triggered.connect(self._edit_criteria)
-        settings_menu.addAction(crit)
+        criteria = QAction("Stability criteria…", self)
+        criteria.triggered.connect(self._edit_criteria)
+        settings_menu.addAction(criteria)
         open_logs = QAction("Open log folder", self)
         open_logs.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir()))))
@@ -576,8 +425,6 @@ class MainWindow(QMainWindow):
         about = QAction(f"About {APP_NAME}…", self)
         about.triggered.connect(self._about)
         help_menu.addAction(about)
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._laser_off,
-                  context=Qt.ShortcutContext.ApplicationShortcut)
 
     def _build_connection_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
@@ -593,17 +440,17 @@ class MainWindow(QMainWindow):
                                  "never turns a laser on.")
         self.find_btn.clicked.connect(self._find_laser)
         self.baud_combo = QComboBox()
-        for b in BAUD_RATES:
-            self.baud_combo.addItem(str(b), b)
+        for baud in BAUD_RATES:
+            self.baud_combo.addItem(str(baud), baud)
         self.baud_combo.setCurrentText(str(self.settings.value("baud", DEFAULT_BAUD)))
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.setMinimumWidth(110)
         self.connect_btn.clicked.connect(self._toggle_connection)
         self.link_label = QLabel()
 
-        for w in (QLabel("Port"), self.port_combo, refresh, self.find_btn, QLabel("Baud"),
-                  self.baud_combo, self.connect_btn):
-            bar.addWidget(w)
+        for widget in (QLabel("Port"), self.port_combo, refresh, self.find_btn, QLabel("Baud"),
+                       self.baud_combo, self.connect_btn):
+            bar.addWidget(widget)
         bar.addSpacing(16)
         bar.addWidget(self.link_label, 1)
         return bar
@@ -611,21 +458,22 @@ class MainWindow(QMainWindow):
     def _build_left_panel(self) -> QWidget:
         panel = QWidget()
         panel.setMinimumWidth(300)
-        col = QVBoxLayout(panel)
-        col.setContentsMargins(0, 0, 0, 0)
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(0, 0, 0, 0)
 
-        # Laser: ON/OFF buttons (the one matching the laser is highlighted) and the state
-        g = QGroupBox()    # untitled: laser
-        v = QVBoxLayout(g)
-        row = QHBoxLayout()
+        # Laser: ON/OFF buttons (the one matching the laser is highlighted) and the state.
+        # The group boxes are untitled to keep the column short.
+        box = QGroupBox()
+        rows = QVBoxLayout(box)
+        buttons = QHBoxLayout()
         self.on_btn = QPushButton("LASER ON")
         self.off_btn = QPushButton("LASER OFF  (Esc)")
-        for b in (self.on_btn, self.off_btn):
-            b.setMinimumHeight(48)
-            row.addWidget(b, 1)
+        for button in (self.on_btn, self.off_btn):
+            button.setMinimumHeight(48)
+            buttons.addWidget(button, 1)
         self.on_btn.clicked.connect(self._laser_on)
         self.off_btn.clicked.connect(self._laser_off)
-        v.addLayout(row)
+        rows.addLayout(buttons)
         state_row = QHBoxLayout()
         state_row.addWidget(QLabel("State"))
         self.state_chip = QLabel("—")
@@ -633,12 +481,12 @@ class MainWindow(QMainWindow):
         self.state_chip.setMinimumWidth(110)
         state_row.addWidget(self.state_chip)
         state_row.addStretch(1)
-        v.addLayout(state_row)
-        col.addWidget(g)
+        rows.addLayout(state_row)
+        column.addWidget(box)
 
         # Mode and setpoint
-        g = QGroupBox()    # untitled: mode and setpoint
-        f = QFormLayout(g)
+        box = QGroupBox()
+        form = QFormLayout(box)
         mode_row = QHBoxLayout()
         self.power_radio = QRadioButton("Power (constant power)")
         self.current_radio = QRadioButton("Current")
@@ -649,70 +497,70 @@ class MainWindow(QMainWindow):
         self.power_radio.toggled.connect(self._mode_radio_changed)
         mode_row.addWidget(self.power_radio)
         mode_row.addWidget(self.current_radio)
-        f.addRow(mode_row)
-        sp_row = QHBoxLayout()
+        form.addRow(mode_row)
+        setpoint_row = QHBoxLayout()
         self.setpoint_spin = NoWheelDoubleSpinBox()
         self.setpoint_spin.setDecimals(1)
         self.setpoint_spin.setKeyboardTracking(False)
         self.apply_btn = QPushButton("Apply")
         self.apply_btn.clicked.connect(self._apply_setpoint)
-        sp_row.addWidget(self.setpoint_spin, 1)
-        sp_row.addWidget(self.apply_btn)
+        setpoint_row.addWidget(self.setpoint_spin, 1)
+        setpoint_row.addWidget(self.apply_btn)
         self.setpoint_title = QLabel("Setpoint (mW)")
-        f.addRow(self.setpoint_title, sp_row)
-        col.addWidget(g)
+        form.addRow(self.setpoint_title, setpoint_row)
+        column.addWidget(box)
 
         # Readouts
-        g = QGroupBox()    # untitled: readouts
-        f = QFormLayout(g)
+        box = QGroupBox()
+        form = QFormLayout(box)
         self.cur_label = big_label()
         self.cur_label.setStyleSheet(f"color:{CURRENT_COLOR}")
         self.pwr_label = big_label()
         self.pwr_label.setStyleSheet(f"color:{POWER_COLOR}")
-        f.addRow("Diode current", self.cur_label)
-        f.addRow("Output power", self.pwr_label)
-        col.addWidget(g)
+        form.addRow("Diode current", self.cur_label)
+        form.addRow("Output power", self.pwr_label)
+        column.addWidget(box)
 
         # Status
-        g = QGroupBox()    # untitled: status
-        f = QFormLayout(g)
-        self.status_labels = {}
+        box = QGroupBox()
+        form = QFormLayout(box)
+        self.status_labels: dict[str, QLabel] = {}
         for key, title in (("base_temp", "Base plate"), ("ld_temp", "Diode temp"),
                            ("wgp_temp", "Waveguide temp"), ("ld_tec", "Diode TEC"),
                            ("wgp_tec", "Waveguide TEC"), ("interlock", "Interlock"),
                            ("alarms", "Alarms"), ("warnings", "Warnings"),
                            ("hours", "Operating time"), ("version", "Firmware")):
-            lbl = QLabel("—")
-            lbl.setWordWrap(True)
-            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            self.status_labels[key] = lbl
-            f.addRow(title, lbl)
-        col.addWidget(g)
-        col.addStretch(1)
+            label = QLabel("—")
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.status_labels[key] = label
+            form.addRow(title, label)
+        column.addWidget(box)
+        column.addStretch(1)
         self._mode_radio_changed()
         return panel
 
     def _build_chart_panel(self) -> QWidget:
         panel = QWidget()
-        v = QVBoxLayout(panel)
-        v.setContentsMargins(0, 0, 0, 0)
-        self.chart = LiveChart()
-        v.addWidget(self.chart, 1)
+        rows = QVBoxLayout(panel)
+        rows.setContentsMargins(0, 0, 0, 0)
+        self.chart = LiveChart(LaserInfo.cur_limit)
+        rows.addWidget(self.chart, 1)
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Window"))
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Window"))
         self.window_combo = QComboBox()
         self.window_combo.addItems(list(WINDOWS))
         self.window_combo.currentTextChanged.connect(self._window_changed)
         saved = str(self.settings.value("window", "1 min"))
         self.window_combo.setCurrentText(saved if saved in WINDOWS else "1 min")
-        row.addWidget(self.window_combo)
-        row.addWidget(QLabel("Poll"))
+        controls.addWidget(self.window_combo)
+        controls.addWidget(QLabel("Poll"))
         self.poll_combo = QComboBox()
         self.poll_combo.addItems(list(POLL_RATES))
         self.poll_combo.setCurrentText(self.settings.value("poll", "2 Hz"))
         self.poll_combo.currentTextChanged.connect(self._poll_changed)
-        row.addWidget(self.poll_combo)
+        controls.addWidget(self.poll_combo)
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setCheckable(True)
         self.pause_btn.toggled.connect(self._pause_toggled)
@@ -728,42 +576,44 @@ class MainWindow(QMainWindow):
                                     "the chart, on the same time axis. Diode and base-plate "
                                     "temperatures are watched and warned about, not plotted.")
         self.temps_check.toggled.connect(self._temps_toggled)
-        self.temps_check.setChecked(str(self.settings.value("show_temps", "false")).lower() == "true")
-        row.addWidget(self.temps_check)
-        row.addStretch(1)
-        for b in (self.pause_btn, clear_btn, self.log_btn, png_btn):
-            row.addWidget(b)
-        v.addLayout(row)
+        self.temps_check.setChecked(
+            str(self.settings.value("show_temps", "false")).lower() == "true")
+        controls.addWidget(self.temps_check)
+        controls.addStretch(1)
+        for button in (self.pause_btn, clear_btn, self.log_btn, png_btn):
+            controls.addWidget(button)
+        rows.addLayout(controls)
         return panel
 
     def _build_console(self) -> QWidget:
-        g = QGroupBox("Console")
-        v = QVBoxLayout(g)
+        box = QGroupBox("Console")
+        rows = QVBoxLayout(box)
         self.console_out = QPlainTextEdit()
         self.console_out.setReadOnly(True)
         self.console_out.setMaximumBlockCount(2000)
         mono = QFont("Consolas")
         mono.setStyleHint(QFont.StyleHint.Monospace)
         self.console_out.setFont(mono)
-        v.addWidget(self.console_out, 1)
-        row = QHBoxLayout()
+        rows.addWidget(self.console_out, 1)
+        input_row = QHBoxLayout()
         self.console_in = QLineEdit()
         self.console_in.setFont(mono)
         self.console_in.setPlaceholderText("Raw command, e.g. GA, GET_OP_HOUR, HELP  (↑/↓ history)")
         self.console_in.returnPressed.connect(self._send_raw)
-        self.console_in.installEventFilter(self)
+        self.console_in.installEventFilter(self)    # Up/Down history: see eventFilter
         self.send_btn = QPushButton("Send")
         self.send_btn.clicked.connect(self._send_raw)
         self.query_btn = QPushButton("Capture QUERY")
         self.query_btn.setToolTip("Send QUERY and show Table 10 decoded (unverified scaling)")
         self.query_btn.clicked.connect(self._capture_query)
-        row.addWidget(self.console_in, 1)
-        row.addWidget(self.send_btn)
-        row.addWidget(self.query_btn)
-        v.addLayout(row)
-        return g
+        input_row.addWidget(self.console_in, 1)
+        input_row.addWidget(self.send_btn)
+        input_row.addWidget(self.query_btn)
+        rows.addLayout(input_row)
+        return box
 
     def _build_sim_menu(self) -> None:
+        """The Simulator menu (only with --simulator): fault switches for the simulated laser."""
         menu = self.menuBar().addMenu("&Simulator")
         self.sim_interlock = QAction("Interlock closed", self, checkable=True, checked=True)
         self.sim_interlock.toggled.connect(
@@ -782,36 +632,42 @@ class MainWindow(QMainWindow):
             lambda on: self.sim and setattr(self.sim, "weak_diode", on))
         restart = QAction("Restart warm-up", self)
         restart.triggered.connect(lambda: self.sim and setattr(self.sim, "_t0", time.monotonic()))
-        for a in (self.sim_interlock, self.sim_basetemp, self.sim_basewarm, self.sim_neg5v,
-                  self.sim_weak):
-            menu.addAction(a)
+        for action in (self.sim_interlock, self.sim_basetemp, self.sim_basewarm, self.sim_neg5v,
+                       self.sim_weak):
+            menu.addAction(action)
         menu.addSeparator()
         menu.addAction(restart)
         self.sim_menu = menu
         menu.menuAction().setVisible(self.simulator)
 
-    # ---------------- connection ----------------
+    # ======================================================================================
+    # Connecting and disconnecting
+    # ======================================================================================
+
     def _refresh_ports(self) -> None:
         current = self.port_combo.currentData() or self.settings.value("port", "")
         self.port_combo.clear()
         try:
             from serial.tools import list_ports
-            for p in sorted(list_ports.comports(), key=port_sort_key):
-                if p.description == "n/a":
-                    continue    # Linux placeholder ttyS0..31 with no hardware behind them
-                self.port_combo.addItem(f"{p.device} – {p.description}", p.device)
+            for port in sorted(list_ports.comports(), key=port_sort_key):
+                if port.description == "n/a":
+                    continue    # Linux placeholders ttyS0..31 with no hardware behind them
+                self.port_combo.addItem(f"{port.device} – {port.description}", port.device)
         except ImportError:
             pass
         if self.simulator:
             self.port_combo.addItem("Simulator (no hardware)", SIM_PORT)
         if self.port_combo.count() == 0:
             self.port_combo.addItem("No serial ports found: plug in the adapter, then ↻", None)
-        idx = self.port_combo.findData(current)
-        self.port_combo.setCurrentIndex(max(idx, 0))
+        index = self.port_combo.findData(current)
+        self.port_combo.setCurrentIndex(max(index, 0))
 
     def auto_connect(self) -> None:
         """At startup: connect to the last port used, if it is present and the setting is on.
-        Identity is required (GV must answer 'Ver x.xx') and a failure is not retried."""
+
+        Only the last port is tried, never a scan, because opening a port can reset other
+        devices (e.g. an Arduino). The laser must answer GV like an FCD488 before anything
+        else is sent, and a failure is reported in the console, not retried."""
         if not self.auto_connect_action.isChecked() or self.worker:
             return
         last = self.settings.value("port", "")
@@ -821,14 +677,14 @@ class MainWindow(QMainWindow):
         self._connect(auto=True)
 
     def _find_laser(self) -> None:
-        """Probe the USB-serial ports with GV only; select the one(s) that answer."""
+        """Ask every USB-serial port GV (nothing else); connect if exactly one FCD488 answers."""
         if self.worker:
             return
         self._refresh_ports()
         try:
             from serial.tools import list_ports
             ports = [p for p in sorted(list_ports.comports(), key=port_sort_key)
-                     if port_sort_key(p)[0] is False]          # USB-serial adapters only
+                     if port_sort_key(p)[0] is False]     # USB-serial adapters only
         except ImportError:
             ports = []
         baud = self.baud_combo.currentData()
@@ -837,18 +693,18 @@ class MainWindow(QMainWindow):
         found = []
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            for p in ports:
+            for port in ports:
                 QApplication.processEvents()
-                version = probe_port(p.device, baud)
-                self._log(f"  {p.device}: {version or 'no FCD488 reply'}", "info")
+                version = probe_port(port.device, baud)
+                self._log(f"  {port.device}: {version or 'no FCD488 reply'}", "info")
                 if version:
-                    found.append(p.device)
+                    found.append(port.device)
         finally:
             QApplication.restoreOverrideCursor()
         if not found:
-            QMessageBox.information(self, APP_NAME, "No FCD488 answered on any USB-serial port.\n\n"
-                                    "Check the laser is powered, the cable and the baud rate "
-                                    f"({baud}).")
+            QMessageBox.information(self, APP_NAME, "No FCD488 answered on any USB-serial port."
+                                    "\n\nCheck the laser is powered, the cable and the baud "
+                                    f"rate ({baud}).")
             return
         self.port_combo.setCurrentIndex(self.port_combo.findData(found[0]))
         if len(found) == 1:
@@ -882,11 +738,11 @@ class MainWindow(QMainWindow):
                                        neg5v_alarm=self.sim_neg5v.isChecked(),
                                        weak_diode=self.sim_weak.isChecked())
             sim = self.sim
-            make = lambda: SimTransport(sim, trace=trace)
+            make_transport = lambda: SimTransport(sim, trace=trace)
         else:
             self.sim = None
-            make = lambda: SerialTransport(port, baud, trace=trace)
-        self.worker = LaserWorker(make, POLL_RATES[self.poll_combo.currentText()],
+            make_transport = lambda: SerialTransport(port, baud, trace=trace)
+        self.worker = LaserWorker(make_transport, POLL_RATES[self.poll_combo.currentText()],
                                   require_identity=auto)
         self.worker.connected.connect(self._on_connected)
         self.worker.sample.connect(self._on_sample)
@@ -900,7 +756,8 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _disconnect(self, turn_off: bool | None = None) -> bool:
-        """Returns False if the user cancelled."""
+        """Stop the worker, asking first whether to turn the laser off if it is on.
+        turn_off: True/False to skip the question. Returns False if the user cancelled."""
         if not self.worker:
             return True
         if turn_off is None and (self.sim is not None or not self._laser_is_on()):
@@ -914,7 +771,7 @@ class MainWindow(QMainWindow):
                 return False
             turn_off = answer == QMessageBox.StandardButton.Yes
         if turn_off:
-            self.worker.submit("off")
+            self.worker.submit("off")    # runs before the worker exits
         self.worker.stop()
         self.connect_btn.setEnabled(False)
         return True
@@ -924,7 +781,7 @@ class MainWindow(QMainWindow):
         self._set_connected(True)
         port = self.port_combo.currentText().split(" – ")[0]
         self.link_label.setText(f"● Connected: {port}")
-        self.link_label.setStyleSheet("color:#1e8e3e; font-weight:bold")
+        self.link_label.setStyleSheet(f"color:{GREEN}; font-weight:bold")
         self.status_labels["version"].setText(info.version)
         self.status_labels["hours"].setText(info.op_hours)
         self.chart.set_current_max(info.cur_limit)
@@ -934,8 +791,9 @@ class MainWindow(QMainWindow):
             self._log(f"This device answered {info.version!r} to GV, not 'Ver x.xx' like an "
                       "FCD488. Check the port.", "warn")
         self._auto_connecting = False
-        # The controls default to power mode: users rarely want current mode, and GM reports
-        # current mode while the laser is off even when it then runs in power mode.
+        # The controls always start on power mode: users rarely want current mode, and
+        # (bench, laser 1) GM reports current mode while the laser is off even though it then
+        # runs in power mode.
         self.power_radio.setChecked(True)
         self._mode_radio_changed()
 
@@ -943,7 +801,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.sim = None
         self._set_connected(False)
-        self._stop_logging()
+        self._stop_csv_logging()
         if reason and self._auto_connecting:
             # No pop-up at startup: say so and wait for the user.
             self._log(f"Auto-connect failed: {reason}. Not retrying; use Find laser or Connect.",
@@ -953,7 +811,7 @@ class MainWindow(QMainWindow):
         elif reason:
             self._log(reason, "error")
             self.link_label.setText("● Disconnected")
-            self.link_label.setStyleSheet("color:#c5221f; font-weight:bold")
+            self.link_label.setStyleSheet(f"color:{RED}; font-weight:bold")
             QMessageBox.warning(self, APP_NAME, reason)
         else:
             self.link_label.setText("Disconnected")
@@ -965,20 +823,22 @@ class MainWindow(QMainWindow):
             self.close()
 
     def _set_connected(self, on: bool) -> None:
+        """Enable/disable the controls for the connection state; forget the laser's state
+        on disconnect."""
         self.is_connected = on
         self.find_btn.setEnabled(not on)
         self.connect_btn.setEnabled(True)
         self.connect_btn.setText("Disconnect" if on else "Connect")
-        for w in (self.port_combo, self.baud_combo):
-            w.setEnabled(not on)
-        for w in (self.off_btn, self.apply_btn, self.console_in, self.send_btn,
-                  self.query_btn):
-            w.setEnabled(on)
+        for widget in (self.port_combo, self.baud_combo):
+            widget.setEnabled(not on)
+        for widget in (self.off_btn, self.apply_btn, self.console_in, self.send_btn,
+                       self.query_btn):
+            widget.setEnabled(on)
         self.sim_menu.setEnabled(on and self.sim is not None)
         if not on:
             self.emission = None
             self.alarms = []
-            self.laser_ready = None
+            self.warmup_done = None
             self.display_state = "OFF"
             self.status_labels["interlock"].setText("—")
             self.status_labels["interlock"].setStyleSheet("")
@@ -989,34 +849,80 @@ class MainWindow(QMainWindow):
             self.state_chip.setText("—")
             self.state_chip.setStyleSheet("")
             self.state_chip.setToolTip("")
-        self._update_on_button()
+        self._update_laser_buttons()
+
+    # ======================================================================================
+    # The laser's state as shown to the user
+    # ======================================================================================
 
     def _laser_is_on(self) -> bool:
-        """On if LASER_ON was acknowledged, or (connected mid-run) the diode is drawing current."""
+        """On if LASER ON was the last acknowledged command; if we connected to a laser that
+        was already running (no command sent yet), on if the diode is drawing current."""
         if self.emission is not None:
             return self.emission
-        return self.chart.cur[-1] > 1.0 if self.chart.cur else False
+        return self.chart.cur[-1] > DRAWING_CURRENT_MA if self.chart.cur else False
 
     def _warming_up(self) -> bool:
-        """On, and the laser reports warm-up not done (without GS: no output yet)."""
+        """On, and the laser reports its warm-up isn't done (GS run code 0; it changes exactly
+        when the top rear LED stops blinking). Without a GS reply: until there is output."""
         if not self._laser_is_on():
             return False
-        if self.laser_ready is None:
+        if self.warmup_done is None:
             return self.tracker.state == OFF
-        return not self.laser_ready
+        return not self.warmup_done
 
-    def _update_on_button(self) -> None:
-        interlock = "INTERLOCK" in self.alarms
-        self.on_btn.setEnabled(self.is_connected and not interlock)
-        self.on_btn.setToolTip("Interlock open (HD15 pins 1-3)" if interlock else "")
-        # While the laser is on, the computer may not shut down, log out or sleep.
-        self.shutdown_guard.set_active(self.is_connected and self._laser_is_on())
-        # Highlight the button that matches the laser: solid colour with a heavy dark frame.
-        # The other keeps its colour, paler, so it still reads as available.
+    def _show_state(self, now: float) -> None:
+        """Set the state chip. The states, in order of precedence:
+        FAULT     the laser reports an alarm (GET_ALARM)
+        OFF       the laser is off
+        WARMUP    on, and the laser reports it is warming up. This covers the TEC warm-up and
+                  its start-up search (8 -> 18 -> 3 mW with the output dropping to 0 between
+                  steps, then the setpoint): ~85 s from cold, 4-6 s from a warm restart.
+        CURRENT   running in current mode (fixed diode current; power isn't regulated or checked)
+        SETTLING  warmed up in power mode, but the output isn't stable yet (StabilityTracker)
+        STABLE    the output has stayed within the stability limits for the hold time"""
+        tracker = self.tracker
+        detail = "; ".join(tracker.reasons)
+        if self.alarms:
+            state = "FAULT"
+            detail = "Alarm: " + ", ".join(describe_alarm(a).title for a in self.alarms)
+        elif not self._laser_is_on():
+            state = "OFF"
+            detail = "Laser off"
+        elif self._warming_up():
+            state = "WARMUP"
+            detail = "The laser is running its warm-up and start-up sequence"
+        elif self.info.mode == "I":
+            state = "CURRENT"
+            detail = (f"Current mode, {self.info.cur_setpoint:g} mA: fixed diode current, "
+                      "output power not regulated")
+        elif tracker.state == STABLE:
+            state = "STABLE"
+            detail = "Output stable (Settings > Stability criteria)"
+        else:
+            state = "SETTLING"
+            if tracker.output_since is not None:
+                detail = f"{fmt_duration(now - tracker.output_since)} since output on · " + detail
+        self.display_state = state
+        self.state_chip.setText(state)
+        self.state_chip.setStyleSheet(f"background:{STATE_COLORS[state]}; color:white;"
+                                      " font-weight:bold; border-radius:3px; padding:2px 8px;")
+        self.state_chip.setToolTip(detail)
+
+    def _update_laser_buttons(self) -> None:
+        """Enable LASER ON unless the interlock is open, highlight the button that matches
+        the laser, and switch the shutdown guard on or off with the laser."""
+        interlock_open = "INTERLOCK" in self.alarms
+        self.on_btn.setEnabled(self.is_connected and not interlock_open)
+        self.on_btn.setToolTip("Interlock open (HD15 pins 1-3)" if interlock_open else "")
         on = self.is_connected and self._laser_is_on()
-        for b, color, tint, active in ((self.on_btn, GREEN, "#ceead6", self.is_connected and on),
-                                       (self.off_btn, RED, "#fad2cf", self.is_connected and not on)):
-            b.setStyleSheet(
+        self.shutdown_guard.set_active(on)
+        # The active button: solid colour with a heavy dark frame. The other keeps its colour,
+        # paler, so it still reads as available.
+        for button, color, tint, active in ((self.on_btn, GREEN, "#ceead6", on),
+                                            (self.off_btn, RED, "#fad2cf",
+                                             self.is_connected and not on)):
+            button.setStyleSheet(
                 f"QPushButton {{ background:{color}; color:white; font-weight:bold;"
                 f" border:4px solid #202124; border-radius:6px; }}" if active else
                 f"QPushButton {{ background:{tint}; color:{color}; font-weight:bold;"
@@ -1024,134 +930,119 @@ class MainWindow(QMainWindow):
                 f" QPushButton:hover {{ background:{color}; color:white; }}"
                 " QPushButton:disabled { background:#f1f3f4; color:#9aa0a6; border-color:#dadce0; }")
 
-    # ---------------- worker callbacks ----------------
+    # ======================================================================================
+    # Readings from the worker
+    # ======================================================================================
+
     def _on_sample(self, t: float, cur: float, pwr: float) -> None:
+        """A current/power reading (every poll)."""
         self.cur_label.setText(f"{cur:.1f} mA")
-        self.pwr_label.setText(f"{pwr:.1f} mW")    # GP reports 0.1 mW (bench 2026-12-14)
+        self.pwr_label.setText(f"{pwr:.1f} mW")    # GP's resolution is 0.1 mW (bench)
         self.chart.add(t, cur, pwr)
-        # No power warning during warm-up: the laser steps its own setpoint then (8, 18, 3 mW...)
+        # No power warning during warm-up: the laser steps its own setpoint then.
         self.monitor.update_sample(time.monotonic(), pwr, self.info.mode,
                                    self.info.pwr_setpoint,
                                    self.emission is True and not self._warming_up())
         self._refresh_alerts()
-        before = self.tracker.state
-        first_stable = self.tracker.time_to_stable is None
+        was_stable = self.tracker.state == STABLE
+        first_time = self.tracker.time_to_stable is None
         state = self.tracker.update_sample(t, cur, pwr, self.info.mode, self.info.pwr_setpoint)
-        if state == STABLE and before != STABLE:
-            tts = self.tracker.time_to_stable
-            text = f"Stable after {fmt_duration(tts)}" if first_stable else "Stable again"
-            self._log(text, "info")    # Console only: the chart has no markers
+        if state == STABLE and not was_stable:
+            text = f"Stable after {fmt_duration(self.tracker.time_to_stable)}" if first_time \
+                else "Stable again"
+            self._log(text, "info")    # in the Console only: the chart has no markers
         self._show_state(t)
         if self.csv_writer:
-            s = self.last_status
-            self.csv_writer.writerow([
-                datetime.fromtimestamp(t).isoformat(timespec="milliseconds"),
-                f"{cur:.1f}", f"{pwr:.1f}", self.info.mode,
-                self.info.pwr_setpoint if self.info.mode == "P" else self.info.cur_setpoint,
-                s.get("base_temp"), s.get("ld_temp"), s.get("wgp_temp"), s.get("wgp_target"),
-                " ".join(s.get("alarms", [])),
-                "; ".join(w.title for w in self.monitor.active),
-                self.display_state, s.get("query_raw"), s.get("gs_raw"), s.get("qsp_raw")])
+            self._write_csv_row(t, cur, pwr)
 
-    def _on_status(self, s: dict) -> None:
-        self.last_status = s
-        self._update_mode(s.get("mode"), s.get("mode_value"))
+    def _on_status(self, status: dict) -> None:
+        """The slower status read (every SLOW_POLL_S)."""
+        self.last_status = status
+        self._update_mode(status.get("mode"), status.get("mode_value"))
         for key in ("ld_temp_sp", "wgp_temp_sp"):     # the laser retunes these while running
-            if s.get(key) is not None:
-                setattr(self.info, key, s[key])
-        # The live waveguide setpoint from QSP; the stored GWTS value if QSP isn't available.
-        wgp_sp = s.get("wgp_target") if s.get("wgp_target") is not None else self.info.wgp_temp_sp
-        self.chart.add_temps(time.time(), {"wgp": s.get("wgp_temp"), "wgp_sp": wgp_sp})
+            if status.get(key) is not None:
+                setattr(self.info, key, status[key])
+        # The waveguide setpoint to show and compare with: the live target from QSP, or the
+        # stored GWTS value if QSP didn't answer.
+        wgp_setpoint = (status.get("wgp_target") if status.get("wgp_target") is not None
+                        else self.info.wgp_temp_sp)
+        self.chart.add_temps(time.time(), {"wgp": status.get("wgp_temp"),
+                                           "wgp_sp": wgp_setpoint})
+        self.alarms = status["alarms"]
+        self._show_status_values(status, wgp_setpoint)
 
-        def fmt(v, unit, digits=2):
-            return "—" if v is None else f"{v:.{digits}f} {unit}"
-
-        lbl = self.status_labels
-        lbl["base_temp"].setText(fmt(s["base_temp"], "°C", 1))
-        lbl["ld_temp"].setText(f'{fmt(s["ld_temp"], "°C")}  (set {fmt(self.info.ld_temp_sp, "°C")})')
-        lbl["wgp_temp"].setText(f'{fmt(s["wgp_temp"], "°C")}  (set {fmt(wgp_sp, "°C")})')
-        lbl["ld_tec"].setText(fmt(s["ld_tec"], "mA", 0) + ("  cooling" if (s["ld_tec"] or 0) < 0 else ""))
-        lbl["wgp_tec"].setText(fmt(s["wgp_tec"], "mA", 0) + ("  cooling" if (s["wgp_tec"] or 0) < 0 else ""))
-        self.alarms = s["alarms"]
-        ready = s.get("ready")
-        if ready is not None and ready != self.laser_ready and self._laser_is_on():
-            self._log("Laser reports warm-up done" if ready else
+        warmup_done = status.get("warmup_done")
+        if (warmup_done is not None and warmup_done != self.warmup_done
+                and self._laser_is_on()):
+            self._log("Laser reports warm-up done" if warmup_done else
                       "Laser reports it is warming up", "info")
-        self.laser_ready = ready
-        if "INTERLOCK" in self.alarms:
-            lbl["interlock"].setText("OPEN  (HD15 pins 1-3)")
-            lbl["interlock"].setStyleSheet("color:#c5221f; font-weight:bold")
-        else:
-            lbl["interlock"].setText("Closed")
-            lbl["interlock"].setStyleSheet("color:#1e8e3e")
-        base_alarm = any(describe_alarm(a).title.startswith("Base-plate") for a in self.alarms)
-        if base_alarm and self.base_alarm_since is None:
-            self.base_alarm_since = time.monotonic()
-        elif not base_alarm:
+        self.warmup_done = warmup_done
+
+        has_base_alarm = any(is_base_plate_alarm(a) for a in self.alarms)
+        if has_base_alarm and self.base_alarm_since is None:
+            self.base_alarm_since = time.monotonic()    # start the shutdown countdown
+        elif not has_base_alarm:
             self.base_alarm_since = None
-        base = s["base_temp"]
-        lbl["base_temp"].setStyleSheet(
-            f"color:{RED}; font-weight:bold" if base_alarm
+        base = status["base_temp"]
+        self.status_labels["base_temp"].setStyleSheet(
+            f"color:{RED}; font-weight:bold" if has_base_alarm
             else f"color:{AMBER}; font-weight:bold"
             if base is not None and base >= HealthMonitor.BASE_WARN_C else "")
-        self.monitor.update_status(time.monotonic(), s, self.info.ld_temp_sp,
-                                   wgp_sp, laser_on=self._laser_is_on())
-        self.tracker.update_status(s, self.info.ld_temp_sp, self.info.wgp_temp_sp)
+
+        self.monitor.update_status(time.monotonic(), status, self.info.ld_temp_sp,
+                                   wgp_setpoint, laser_on=self._laser_is_on())
+        self.tracker.update_alarms(self.alarms)
         self._refresh_alerts()
-        self._update_on_button()
+        self._update_laser_buttons()
         if self.is_connected:
             self._show_state(time.time())
 
-    def _refresh_alerts(self) -> None:
-        """Alarms/Warnings rows and the banner. Also ticks the base-plate countdown."""
-        lbl = self.status_labels
-        infos = [describe_alarm(a) for a in self.alarms]
-        warnings = self.monitor.active if self.is_connected else []
-        if any(i.title.startswith("Base-plate") for i in infos):
-            warnings = [w for w in warnings if w.key != "base"]  # the laser's alarm says it already
-        if not self.is_connected:
-            for key in ("alarms", "warnings"):
-                lbl[key].setText("—")
-                lbl[key].setStyleSheet("")
-                lbl[key].setToolTip("")
-        else:
-            lbl["alarms"].setText(", ".join(i.title for i in infos) or "none")
-            lbl["alarms"].setStyleSheet(f"color:{RED}; font-weight:bold" if infos
-                                        else f"color:{GREEN}")
-            lbl["alarms"].setToolTip("\n\n".join(f"{i.code}: {i.detail}" for i in infos))
-            lbl["warnings"].setText(", ".join(w.title for w in warnings) or "none")
-            lbl["warnings"].setStyleSheet(f"color:{AMBER}; font-weight:bold" if warnings
-                                          else f"color:{GREEN}")
-            lbl["warnings"].setToolTip("\n\n".join(w.detail for w in warnings))
+    def _show_status_values(self, status: dict, wgp_setpoint: float | None) -> None:
+        def fmt(value, unit, digits=2):
+            return "—" if value is None else f"{value:.{digits}f} {unit}"
 
-        lines = []
-        for i in infos:
-            extra = ""
-            if i.title.startswith("Base-plate") and self.base_alarm_since is not None:
-                left = BASE_ALARM_SHUTDOWN_S - (time.monotonic() - self.base_alarm_since)
-                extra = (f" <b>Laser shuts down in about {int(left) // 60}:{int(left) % 60:02d}"
-                         " unless the head cools.</b>" if left > 0 else
-                         " <b>2-minute limit passed; the laser has probably shut itself down.</b>")
-            code = "" if i.title.endswith(f"'{i.code}'") else f" <i>[{i.code}]</i>"
-            lines.append(f"<span style='color:{RED}'>&#9632;</span> <b>{i.title}</b>{code}"
-                         f"{extra}<br><span style='color:#5f6368'>{i.detail}</span>")
-        for w in warnings:
-            lines.append(f"<span style='color:{AMBER}'>&#9650;</span> <b>{w.title}</b> "
-                         f"(computed by this tool)<br><span style='color:#5f6368'>{w.detail}</span>")
-        if not lines:
-            self.banner.hide()
+        def tec(value):    # a negative TEC current means it is cooling
+            return fmt(value, "mA", 0) + ("  cooling" if (value or 0) < 0 else "")
+
+        labels = self.status_labels
+        labels["base_temp"].setText(fmt(status["base_temp"], "°C", 1))
+        labels["ld_temp"].setText(
+            f'{fmt(status["ld_temp"], "°C")}  (set {fmt(self.info.ld_temp_sp, "°C")})')
+        labels["wgp_temp"].setText(
+            f'{fmt(status["wgp_temp"], "°C")}  (set {fmt(wgp_setpoint, "°C")})')
+        labels["ld_tec"].setText(tec(status["ld_tec"]))
+        labels["wgp_tec"].setText(tec(status["wgp_tec"]))
+        if "INTERLOCK" in self.alarms:
+            labels["interlock"].setText("OPEN  (HD15 pins 1-3)")
+            labels["interlock"].setStyleSheet(f"color:{RED}; font-weight:bold")
+        else:
+            labels["interlock"].setText("Closed")
+            labels["interlock"].setStyleSheet(f"color:{GREEN}")
+
+    def _update_mode(self, mode: str | None, value: float | None) -> None:
+        """Follow the mode the laser reports (bench: it changes from I to P when the laser
+        starts) and log changes."""
+        info = self.info
+        if mode is None:
             return
-        bg, border = ("#fce8e6", RED) if infos else ("#fef7e0", AMBER)
-        self.banner.setStyleSheet(f"QLabel {{ background:{bg}; border:2px solid {border};"
-                                  f" border-radius:4px; padding:6px; }}")
-        self.banner.setText("<br>".join(lines))
-        self.banner.show()
+        old = (info.mode, info.pwr_setpoint if info.mode == "P" else info.cur_setpoint)
+        info.mode = mode
+        if value is not None:
+            if mode == "P":
+                info.pwr_setpoint = value
+            else:
+                info.cur_setpoint = value
+        new = (info.mode, info.pwr_setpoint if info.mode == "P" else info.cur_setpoint)
+        if new != old:
+            self._log(f"Laser reports {'power' if mode == 'P' else 'current'} mode, "
+                      f"{new[1]:g} {'mW' if mode == 'P' else 'mA'}", "info")
 
     def _on_acked(self, action: str, payload) -> None:
+        """The laser acknowledged a control command (or it failed: action "failed")."""
         if action == "on":
             self.emission = True
-            if self.laser_ready is not None:
-                self.laser_ready = False   # warm-up starts now; the next GS read confirms it
+            if self.warmup_done is not None:
+                self.warmup_done = False   # warm-up starts now; the next GS read confirms it
         elif action == "off":
             self.emission = False
         elif action == "mode":
@@ -1164,133 +1055,98 @@ class MainWindow(QMainWindow):
             self._log(f"Mode set: {'power' if mode == 'P' else 'current'} {value:g} "
                       f"{'mW' if mode == 'P' else 'mA'}", "info")
         if action in ("on", "off"):
-            self._update_on_button()
+            self._update_laser_buttons()
             self._show_state(time.time())
 
-    def _open_session_logs(self, port: str, baud: int) -> None:
-        self._close_session_logs()
-        d = log_dir()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        tag = re.sub(r"[^A-Za-z0-9]+", "", port)
-        self.console_log = SessionLog(d / f"{stamp}_{tag}_console.log")
-        self.serial_log = SessionLog(d / f"{stamp}_{tag}_serial.log")
-        header = [f"{APP_NAME} {APP_VERSION}", f"Started {datetime.now().isoformat(timespec='seconds')}",
-                  f"Port {port}, {baud} baud, poll {self.poll_combo.currentText()}",
-                  f"Line ending sent: {fcd488_protocol.EOL!r}",
-                  f"Stability criteria: {self.tracker.criteria}",
-                  f"Host: {platform.platform()}, Python {platform.python_version()}", ""]
-        for log in (self.console_log, self.serial_log):
-            for line in header:
-                log.write(line)
-        self._log(f"Session logs: {d}", "info")
+    # ======================================================================================
+    # Alarms and warnings
+    # ======================================================================================
 
-    def _close_session_logs(self) -> None:
-        for log in (self.console_log, self.serial_log):
-            if log:
-                log.close()
-        self.console_log = self.serial_log = None
+    def _refresh_alerts(self) -> None:
+        """Update the Alarms and Warnings rows and the banner. Runs every second too, to
+        tick the base-plate shutdown countdown."""
+        alarms = [describe_alarm(a) for a in self.alarms]
+        warnings = self.monitor.active if self.is_connected else []
+        if any(is_base_plate_alarm(a.code) for a in alarms):
+            warnings = [w for w in warnings if w.key != "base"]  # the laser's alarm says it already
+        self._show_alert_rows(alarms, warnings)
 
-    def _show_state(self, now: float) -> None:
-        """States for the user:
-        FAULT     the laser reports an alarm (GET_ALARM)
-        OFF       the laser is off
-        WARMUP    on, and the laser reports it is warming up (GS field 15 = 0): TEC warm-up
-                  and its stepped start-up (8 -> 18 -> 3 -> 22 mW, with dropouts). Without a
-                  GS reply, warm-up lasts until there is output.
-        CURRENT   running in current mode (fixed diode current; power isn't regulated or checked)
-        SETTLING  warmed up, but the power is outside this tool's limits
-        STABLE    the power has been within limits for the hold time"""
-        tr = self.tracker
-        detail = "; ".join(tr.reasons)
-        if self.alarms:
-            text = "FAULT"
-            detail = "Alarm: " + ", ".join(describe_alarm(a).title for a in self.alarms)
-        elif not self._laser_is_on():
-            text = "OFF"
-            detail = "Laser off"
-        elif self._warming_up():
-            text = "WARMUP"
-            detail = "The laser is running its warm-up and start-up sequence"
-        elif self.info.mode == "I":
-            text = "CURRENT"
-            detail = (f"Current mode, {self.info.cur_setpoint:g} mA: fixed diode current, "
-                      "output power not regulated")
-        elif tr.state == STABLE:
-            text = "STABLE"
-            detail = "Output stable (Settings > Stability criteria)"
-        else:
-            text = "SETTLING"
-            if tr.output_since is not None:
-                detail = f"{fmt_duration(now - tr.output_since)} since output on · " + detail
-        color = DISPLAY_COLORS[text]
-        self.display_state = text
-        self.state_chip.setText(text)
-        self.state_chip.setStyleSheet(f"background:{color}; color:white; font-weight:bold;"
-                                      " border-radius:3px; padding:2px 8px;")
-        self.state_chip.setToolTip(detail)
-
-    def _load_criteria(self) -> StabilityCriteria:
-        c = StabilityCriteria()
-        for name in c.__dataclass_fields__:
-            value = self.settings.value(f"stability/{name}")
-            if value is not None:
-                setattr(c, name, float(value))
-        return c
-
-    def _edit_criteria(self) -> None:
-        dlg = CriteriaDialog(self.tracker.criteria, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.tracker.criteria = dlg.criteria()
-            for name, value in vars(self.tracker.criteria).items():
-                self.settings.setValue(f"stability/{name}", value)
-            self._log("Stability criteria updated", "info")
-
-    def _update_mode(self, mode: str | None, value: float | None) -> None:
-        """Track the mode the laser reports (it changes from I to P when the laser starts)."""
-        i = self.info
-        if mode is None:
+        lines = []
+        for alarm in alarms:
+            countdown = ""
+            if is_base_plate_alarm(alarm.code) and self.base_alarm_since is not None:
+                left = BASE_ALARM_SHUTDOWN_S - (time.monotonic() - self.base_alarm_since)
+                countdown = (f" <b>Laser shuts down in about {int(left) // 60}:{int(left) % 60:02d}"
+                             " unless the head cools.</b>" if left > 0 else
+                             " <b>2-minute limit passed; the laser has probably shut itself "
+                             "down.</b>")
+            code = "" if alarm.title.endswith(f"'{alarm.code}'") else f" <i>[{alarm.code}]</i>"
+            lines.append(f"<span style='color:{RED}'>&#9632;</span> <b>{alarm.title}</b>{code}"
+                         f"{countdown}<br><span style='color:{GREY}'>{alarm.detail}</span>")
+        for warning in warnings:
+            lines.append(f"<span style='color:{AMBER}'>&#9650;</span> <b>{warning.title}</b> "
+                         f"(computed by this tool)<br><span style='color:{GREY}'>"
+                         f"{warning.detail}</span>")
+        if not lines:
+            self.banner.hide()
             return
-        old = (i.mode, i.pwr_setpoint if i.mode == "P" else i.cur_setpoint)
-        i.mode = mode
-        if value is not None:
-            if mode == "P":
-                i.pwr_setpoint = value
-            else:
-                i.cur_setpoint = value
-        new = (i.mode, i.pwr_setpoint if i.mode == "P" else i.cur_setpoint)
-        if new != old:
-            self._log(f"Laser reports {'power' if mode == 'P' else 'current'} mode, "
-                      f"{new[1]:g} {'mW' if mode == 'P' else 'mA'}", "info")
+        background, border = ("#fce8e6", RED) if alarms else ("#fef7e0", AMBER)
+        self.banner.setStyleSheet(f"QLabel {{ background:{background}; border:2px solid {border};"
+                                  f" border-radius:4px; padding:6px; }}")
+        self.banner.setText("<br>".join(lines))
+        self.banner.show()
 
-    # ---------------- user actions ----------------
+    def _show_alert_rows(self, alarms: list, warnings: list) -> None:
+        labels = self.status_labels
+        if not self.is_connected:
+            for key in ("alarms", "warnings"):
+                labels[key].setText("—")
+                labels[key].setStyleSheet("")
+                labels[key].setToolTip("")
+            return
+        labels["alarms"].setText(", ".join(a.title for a in alarms) or "none")
+        labels["alarms"].setStyleSheet(f"color:{RED}; font-weight:bold" if alarms
+                                       else f"color:{GREEN}")
+        labels["alarms"].setToolTip("\n\n".join(f"{a.code}: {a.detail}" for a in alarms))
+        labels["warnings"].setText(", ".join(w.title for w in warnings) or "none")
+        labels["warnings"].setStyleSheet(f"color:{AMBER}; font-weight:bold" if warnings
+                                         else f"color:{GREEN}")
+        labels["warnings"].setToolTip("\n\n".join(w.detail for w in warnings))
+
+    # ======================================================================================
+    # User actions
+    # ======================================================================================
+
     def _laser_on(self) -> None:
         if self.worker and self.on_btn.isEnabled():
             self._log("LASER_ON", "cmd")
             self.worker.submit("on")
 
     def _laser_off(self) -> None:
+        """LASER OFF button and Esc (anywhere in the app)."""
         if self.worker:
             self._log("LASER_OFF", "cmd")
             self.worker.submit("off")
 
     def _mode_radio_changed(self) -> None:
-        power = self.power_radio.isChecked()
-        i = self.info
-        if power:
-            self.setpoint_spin.setRange(0.0, i.pwr_limit)
-            self.setpoint_spin.setDecimals(2)        # SM P 21.95 accepted (bench 2026-12-15)
-            self.setpoint_spin.setSingleStep(0.5)
-            self.setpoint_spin.setValue(i.pwr_setpoint)
+        """Set up the setpoint box for the selected mode."""
+        info = self.info
+        spin = self.setpoint_spin
+        if self.power_radio.isChecked():
+            spin.setRange(0.0, info.pwr_limit)
+            spin.setDecimals(2)              # bench: "SM P 21.95" is accepted
+            spin.setSingleStep(0.5)
+            spin.setValue(info.pwr_setpoint)
             self.setpoint_title.setText("Setpoint (mW)")
-            self.setpoint_spin.setToolTip(f"0 to {i.pwr_limit:g} mW")
+            spin.setToolTip(f"0 to {info.pwr_limit:g} mW")
         else:
-            max_cur = 0.95 * i.cur_limit
-            self.setpoint_spin.setRange(0.0, max_cur)
-            self.setpoint_spin.setDecimals(1)
-            self.setpoint_spin.setSingleStep(5.0)
-            self.setpoint_spin.setValue(i.cur_setpoint)
+            max_current = 0.95 * info.cur_limit
+            spin.setRange(0.0, max_current)
+            spin.setDecimals(1)
+            spin.setSingleStep(5.0)
+            spin.setValue(info.cur_setpoint)
             self.setpoint_title.setText("Setpoint (mA)")
-            self.setpoint_spin.setToolTip(f"0 to {max_cur:g} mA (0.95 × {i.cur_limit:g} mA)")
+            spin.setToolTip(f"0 to {max_current:g} mA (0.95 × {info.cur_limit:g} mA)")
 
     def _apply_setpoint(self) -> None:
         if not self.worker:
@@ -1305,8 +1161,7 @@ class MainWindow(QMainWindow):
                 "will drift with temperature.")
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        cmd = f"SET_MODE {mode} {value:g}"
-        self._log(cmd, "cmd")
+        self._log(f"SET_MODE {mode} {value:g}", "cmd")
         self.worker.submit("mode", mode, value)
 
     def _capture_query(self) -> None:
@@ -1315,6 +1170,7 @@ class MainWindow(QMainWindow):
             self.worker.submit("query")
 
     def _send_raw(self) -> None:
+        """Send the console's text as a raw command (PWD is refused)."""
         text = self.console_in.text().strip()
         if not text or not self.worker:
             return
@@ -1328,6 +1184,7 @@ class MainWindow(QMainWindow):
         self.worker.submit("raw", text)
 
     def eventFilter(self, obj, event):
+        """Up / Down in the console input step through the command history."""
         if obj is self.console_in and event.type() == event.Type.KeyPress and self.history:
             if event.key() == Qt.Key.Key_Up:
                 self.history_pos = max(self.history_pos - 1, 0)
@@ -1349,55 +1206,6 @@ class MainWindow(QMainWindow):
         self.pause_btn.setText("Resume" if paused else "Pause")
         self.chart.set_paused(paused)
 
-    def _log_toggled(self, on: bool) -> None:
-        if not on:
-            self._stop_logging()
-            return
-        default = datetime.now().strftime("FCD488_%Y%m%d_%H%M%S.csv")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Log to CSV", str(self.settings.value("log_dir", str(log_dir()))) + "/" + default,
-            "CSV files (*.csv)")
-        if not path:
-            self.log_btn.setChecked(False)
-            return
-        self.settings.setValue("log_dir", path.rsplit("/", 1)[0])
-        self.csv_file = open(path, "w", newline="", buffering=1)
-        self.csv_writer = csv.writer(self.csv_file)
-        self.csv_writer.writerow(["timestamp", "current_mA", "power_mW", "mode", "setpoint",
-                                  "base_temp_C", "diode_temp_C", "wgp_temp_C", "wgp_setpoint_C",
-                                  "alarms", "warnings", "state", "query", "gs", "qsp"])
-        self.log_btn.setText("Logging… (stop)")
-        self._log(f"Logging to {path}", "info")
-
-    def _stop_logging(self) -> None:
-        if self.csv_file:
-            self.csv_file.close()
-            self._log("CSV log closed", "info")
-        self.csv_file = self.csv_writer = None
-        self.log_btn.blockSignals(True)
-        self.log_btn.setChecked(False)
-        self.log_btn.blockSignals(False)
-        self.log_btn.setText("Log to CSV…")
-
-    def _about(self) -> None:
-        from PySide6 import __version__ as pyside_version
-        QMessageBox.about(self, f"About {APP_NAME}", f"""
-            <h3>{APP_NAME}</h3>
-            <p>Version {APP_VERSION}</p>
-            <p>Control and live monitoring for JDSU / Lumentum FCD488 488&nbsp;nm lasers
-            over RS-232.</p>
-            <p>&copy; 2026 {COMPANY}. Released under the MIT License.<br>
-            Support: <a href="mailto:{SUPPORT_EMAIL}">{SUPPORT_EMAIL}</a></p>
-            <p><b>Laser safety:</b> the FCD488 is a Class 3B laser product. Follow your laser
-            safety procedures and wear suitable eye protection whenever it can emit.</p>
-            <p style="color:#5f6368">Not affiliated with or endorsed by JDSU or Lumentum.
-            Provided as is, without warranty.</p>
-            <p style="color:#5f6368">Developed by {COMPANY} with the help of Claude (Anthropic).<br>
-            Built with Python, Qt for Python (PySide6, LGPL&nbsp;v3), pyqtgraph (MIT),
-            pySerial (BSD) and NumPy (BSD).</p>
-            <p style="color:#5f6368">Python {platform.python_version()},
-            PySide6 {pyside_version}, {platform.system()} {platform.release()}</p>""")
-
     def _window_changed(self, name: str) -> None:
         self.chart.set_window(WINDOWS[name])
         self.settings.setValue("window", name)
@@ -1413,15 +1221,56 @@ class MainWindow(QMainWindow):
             self.chart.grab().save(path)     # includes the temperature plot when shown
             self._log(f"Chart saved to {path}", "info")
 
+    def _load_criteria(self) -> StabilityCriteria:
+        criteria = StabilityCriteria()
+        for name in criteria.__dataclass_fields__:
+            value = self.settings.value(f"stability/{name}")
+            if value is not None:
+                setattr(criteria, name, float(value))
+        return criteria
+
+    def _edit_criteria(self) -> None:
+        dialog = CriteriaDialog(self.tracker.criteria, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.tracker.criteria = dialog.criteria()
+            for name, value in vars(self.tracker.criteria).items():
+                self.settings.setValue(f"stability/{name}", value)
+            self._log("Stability criteria updated", "info")
+
+    def _about(self) -> None:
+        from PySide6 import __version__ as pyside_version
+        QMessageBox.about(self, f"About {APP_NAME}", f"""
+            <h3>{APP_NAME}</h3>
+            <p>Version {APP_VERSION}</p>
+            <p>Control and live monitoring for JDSU / Lumentum FCD488 488&nbsp;nm lasers
+            over RS-232.</p>
+            <p>&copy; 2026 {COMPANY}. Released under the MIT License.<br>
+            Support: <a href="mailto:{SUPPORT_EMAIL}">{SUPPORT_EMAIL}</a></p>
+            <p><b>Laser safety:</b> the FCD488 is a Class 3B laser product. Follow your laser
+            safety procedures and wear suitable eye protection whenever it can emit.</p>
+            <p style="color:{GREY}">Not affiliated with or endorsed by JDSU or Lumentum.
+            Provided as is, without warranty.</p>
+            <p style="color:{GREY}">Developed by {COMPANY} with the help of Claude (Anthropic).<br>
+            Built with Python, Qt for Python (PySide6, LGPL&nbsp;v3), pyqtgraph (MIT),
+            pySerial (BSD) and NumPy (BSD).</p>
+            <p style="color:{GREY}">Python {platform.python_version()},
+            PySide6 {pyside_version}, {platform.system()} {platform.release()}</p>""")
+
+    # ======================================================================================
+    # Logging: the console, the session logs and the CSV
+    # ======================================================================================
+
     def _log(self, text: str, kind: str = "info") -> None:
+        """Show a line in the Console (kind: cmd, reply, info, warn, error) and write it to
+        the session's console log."""
         stamp = datetime.now().strftime("%H:%M:%S")
-        color = {"cmd": "#1a73e8", "reply": "#202124", "warn": "#b06000",
-                 "error": "#c5221f", "info": "#5f6368"}.get(kind, "#202124")
+        color = {"cmd": "#1a73e8", "reply": "#202124", "warn": AMBER,
+                 "error": RED, "info": GREY}.get(kind, "#202124")
         prefix = "&gt; " if kind == "cmd" else ""
         safe = text.replace("&", "&amp;").replace("<", "&lt;")
-        # keep leading indentation (HTML would collapse it)
-        safe = "<br>".join("&nbsp;" * (len(ln) - len(ln.lstrip(" "))) + ln.lstrip(" ")
-                           for ln in safe.split("\n"))
+        # Keep leading indentation (HTML would collapse it).
+        safe = "<br>".join("&nbsp;" * (len(line) - len(line.lstrip(" "))) + line.lstrip(" ")
+                           for line in safe.split("\n"))
         self.console_out.appendHtml(
             f'<span style="color:#9aa0a6">{stamp}</span> '
             f'<span style="color:{color}">{prefix}{safe}</span>')
@@ -1432,20 +1281,97 @@ class MainWindow(QMainWindow):
             for i, line in enumerate(text.split("\n")):
                 self.console_log.write(f"{stamp} {tag if i == 0 else '    '}{line}")
 
+    def _open_session_logs(self, port: str, baud: int) -> None:
+        """Start the console log and raw serial trace for a new connection."""
+        self._close_session_logs()
+        folder = log_dir()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        tag = re.sub(r"[^A-Za-z0-9]+", "", port)
+        self.console_log = SessionLog(folder / f"{stamp}_{tag}_console.log")
+        self.serial_log = SessionLog(folder / f"{stamp}_{tag}_serial.log")
+        header = [f"{APP_NAME} {APP_VERSION}",
+                  f"Started {datetime.now().isoformat(timespec='seconds')}",
+                  f"Port {port}, {baud} baud, poll {self.poll_combo.currentText()}",
+                  f"Line ending sent: {EOL!r}",
+                  f"Stability criteria: {self.tracker.criteria}",
+                  f"Host: {platform.platform()}, Python {platform.python_version()}", ""]
+        for log in (self.console_log, self.serial_log):
+            for line in header:
+                log.write(line)
+        self._log(f"Session logs: {folder}", "info")
+
+    def _close_session_logs(self) -> None:
+        for log in (self.console_log, self.serial_log):
+            if log:
+                log.close()
+        self.console_log = self.serial_log = None
+
+    CSV_HEADER = ["timestamp", "current_mA", "power_mW", "mode", "setpoint",
+                  "base_temp_C", "diode_temp_C", "wgp_temp_C", "wgp_setpoint_C",
+                  "alarms", "warnings", "state", "query", "gs", "qsp"]
+
+    def _log_toggled(self, on: bool) -> None:
+        if not on:
+            self._stop_csv_logging()
+            return
+        default = datetime.now().strftime("FCD488_%Y%m%d_%H%M%S.csv")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Log to CSV", str(self.settings.value("log_dir", str(log_dir()))) + "/" + default,
+            "CSV files (*.csv)")
+        if not path:
+            self.log_btn.setChecked(False)
+            return
+        self.settings.setValue("log_dir", path.rsplit("/", 1)[0])
+        self.csv_file = open(path, "w", newline="", buffering=1)
+        self.csv_writer = csv.writer(self.csv_file)
+        self.csv_writer.writerow(self.CSV_HEADER)
+        self.log_btn.setText("Logging… (stop)")
+        self._log(f"Logging to {path}", "info")
+
+    def _write_csv_row(self, t: float, cur: float, pwr: float) -> None:
+        """One row per current/power sample; the status columns repeat the latest status
+        read. The raw QUERY, GS and QSP replies are kept for later analysis."""
+        status = self.last_status
+        info = self.info
+        self.csv_writer.writerow([
+            datetime.fromtimestamp(t).isoformat(timespec="milliseconds"),
+            f"{cur:.1f}", f"{pwr:.1f}", info.mode,
+            info.pwr_setpoint if info.mode == "P" else info.cur_setpoint,
+            status.get("base_temp"), status.get("ld_temp"), status.get("wgp_temp"),
+            status.get("wgp_target"),
+            " ".join(status.get("alarms", [])),
+            "; ".join(w.title for w in self.monitor.active),
+            self.display_state, status.get("query_raw"), status.get("gs_raw"),
+            status.get("qsp_raw")])
+
+    def _stop_csv_logging(self) -> None:
+        if self.csv_file:
+            self.csv_file.close()
+            self._log("CSV log closed", "info")
+        self.csv_file = self.csv_writer = None
+        self.log_btn.blockSignals(True)
+        self.log_btn.setChecked(False)
+        self.log_btn.blockSignals(False)
+        self.log_btn.setText("Log to CSV…")
+
+    # ======================================================================================
+    # Closing, and the computer shutting down
+    # ======================================================================================
+
     def closeEvent(self, event) -> None:
         if self.worker:
             if not self._disconnect():
-                event.ignore()
+                event.ignore()    # the user cancelled
                 return
             self._close_after_disconnect = True
-            event.ignore()  # close once the worker reports it has finished
+            event.ignore()        # close once the worker reports it has finished
             return
         self.settings.setValue("poll", self.poll_combo.currentText())
         self.shutdown_guard.set_active(False)
         event.accept()
 
     def on_session_end(self, manager) -> None:
-        """The desktop is logging out or shutting down (Qt commitDataRequest; on Windows
+        """The desktop is logging out or shutting down (Qt's commitDataRequest; on Windows
         WM_QUERYENDSESSION). Refuse while the laser is on."""
         if not self.shutdown_guard.active:
             return
@@ -1467,68 +1393,78 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(5000, QApplication.quit)   # don't hang if the laser doesn't answer
 
 
-def install_session_handlers(app: QApplication, win: MainWindow) -> None:
-    """Refuse log-out/shutdown while the laser is on; turn it off if the system kills us."""
-    app.commitDataRequest.connect(win.on_session_end)
-    for sig in ("SIGTERM", "SIGHUP"):           # SIGHUP doesn't exist on Windows
-        if hasattr(signal, sig):
-            signal.signal(getattr(signal, sig),
-                          lambda *_: QTimer.singleShot(0, win.terminate_safely))
+def install_session_handlers(app: QApplication, window: MainWindow) -> None:
+    """Refuse log-out/shutdown while the laser is on; turn it off if the system kills us.
 
+    Python runs signal handlers only between Python bytecodes, not while Qt's event loop
+    waits in C++. The banner timer calls Python every second, so a SIGTERM is handled
+    within a second."""
+    app.commitDataRequest.connect(window.on_session_end)
+    for name in ("SIGTERM", "SIGHUP"):           # SIGHUP doesn't exist on Windows
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name),
+                          lambda *_: QTimer.singleShot(0, window.terminate_safely))
+
+
+# ==========================================================================================
+# Start-up and the self-test
+# ==========================================================================================
 
 def main() -> None:
     pg.setConfigOptions(antialias=True, background="w", foreground="#202124")
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    win = MainWindow(simulator="--simulator" in sys.argv or "--selftest" in sys.argv)
-    win.show()
-    install_session_handlers(app, win)
+    window = MainWindow(simulator="--simulator" in sys.argv or "--selftest" in sys.argv)
+    window.show()
+    install_session_handlers(app, window)
     if "--selftest" in sys.argv:
-        run_selftest(win, app)
+        run_selftest(window, app)
     elif "--simulator" not in sys.argv:
-        QTimer.singleShot(300, win.auto_connect)
+        QTimer.singleShot(300, window.auto_connect)
     sys.exit(app.exec())
 
 
-def run_selftest(win: "MainWindow", app: QApplication) -> None:
-    """Simulator run that exercises the GUI and logging, then writes a summary and exits."""
+def run_selftest(window: MainWindow, app: QApplication) -> None:
+    """A ~12 s simulator run that exercises the GUI and logging, then writes
+    logs/selftest_result.txt (PASS/FAIL) and exits. A quick check that a build works on a
+    new PC."""
     results = []
 
-    def note(msg):
-        results.append(f"{datetime.now().strftime('%H:%M:%S')} {msg}")
+    def note(message):
+        results.append(f"{datetime.now().strftime('%H:%M:%S')} {message}")
 
-    def start():
-        win.port_combo.setCurrentIndex(win.port_combo.findData(SIM_PORT))
-        win._connect()
+    def connect():
+        window.port_combo.setCurrentIndex(window.port_combo.findData(SIM_PORT))
+        window._connect()
 
     def laser_on():
-        if not win.sim:
+        if not window.sim:
             note("FAIL: simulator did not connect")
             return
-        win.sim.warmup_s = 0.0
-        win.sim.startup_tau_s = 2.0
-        win._laser_on()
+        window.sim.warmup_s = 0.0
+        window.sim.startup_tau_s = 2.0
+        window._laser_on()
 
     def check():
-        note(f"power {win.pwr_label.text()}, current {win.cur_label.text()}, "
-             f"state {win.tracker.state}, alarms {win.alarms or 'none'}")
-        win._capture_query()
+        note(f"power {window.pwr_label.text()}, current {window.cur_label.text()}, "
+             f"state {window.tracker.state}, alarms {window.alarms or 'none'}")
+        window._capture_query()
 
     def finish():
-        win._disconnect(turn_off=True)
+        window._disconnect(turn_off=True)
 
     def write_summary():
         logs = sorted(log_dir().glob("*_Simulator_*.log"))[-2:]
-        ok = win.cur_label.text() != "—" and len(logs) == 2
+        ok = window.cur_label.text() != "—" and len(logs) == 2
         note(f"log files: {[f.name for f in logs]}")
         note("RESULT: PASS" if ok else "RESULT: FAIL")
         (log_dir() / "selftest_result.txt").write_text(
             f"{APP_NAME} {APP_VERSION} self-test\n" + "\n".join(results) + "\n", encoding="utf-8")
         app.quit()
 
-    for t, fn in ((300, start), (1500, laser_on), (9000, check), (10500, finish),
-                  (12000, write_summary)):
-        QTimer.singleShot(t, fn)
+    for delay_ms, step in ((300, connect), (1500, laser_on), (9000, check), (10500, finish),
+                           (12000, write_summary)):
+        QTimer.singleShot(delay_ms, step)
 
 
 if __name__ == "__main__":
