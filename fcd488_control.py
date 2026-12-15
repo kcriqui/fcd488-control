@@ -388,6 +388,7 @@ class MainWindow(QMainWindow):
         self.is_connected = False
         self.sim: SimulatedFCD488 | None = None
         self._auto_connecting = False
+        self._scanning = False                 # Find laser is asking the ports
         self._close_after_disconnect = False   # the window closes once the worker has ended
         self._terminating = False              # the system is closing the app (SIGTERM/SIGHUP)
         # What we know about the laser
@@ -749,7 +750,7 @@ class MainWindow(QMainWindow):
         Only the last port is tried, never a scan, because opening a port can reset other
         devices (e.g. an Arduino). The laser must answer GV like an FCD488 before anything
         else is sent, and a failure is reported in the console, not retried."""
-        if not self.auto_connect_action.isChecked() or self.worker:
+        if not self.auto_connect_action.isChecked() or self.worker or self._scanning:
             return
         last = self.settings.value("port", "")
         if not last or last == SIM_PORT or self.port_combo.findData(last) < 0:
@@ -758,9 +759,38 @@ class MainWindow(QMainWindow):
         self._connect(auto=True)
 
     def _find_laser(self) -> None:
-        """Ask every USB-serial port GV (nothing else); connect if exactly one FCD488 answers."""
-        if self.worker:
+        """Ask every USB-serial port GV (nothing else); connect if exactly one FCD488 answers.
+
+        The window stays alive during the scan (processEvents), so the connection bar is
+        disabled meanwhile: a second click on Find laser or a click on Connect would
+        otherwise start a second scan or connection inside this one."""
+        if self.worker or self._scanning:
             return
+        self._scanning = True
+        bar = (self.find_btn, self.connect_btn, self.port_combo, self.baud_combo)
+        for widget in bar:
+            widget.setEnabled(False)
+        try:
+            found, baud = self._scan_ports()
+        finally:
+            self._scanning = False
+            for widget in bar:
+                widget.setEnabled(True)
+        if not found:
+            QMessageBox.information(self, APP_NAME, "No FCD488 answered on any USB-serial port."
+                                    "\n\nCheck the laser is powered, the cable and the baud "
+                                    f"rate ({baud}).")
+            return
+        self.port_combo.setCurrentIndex(self.port_combo.findData(found[0]))
+        if len(found) == 1:
+            self._connect()
+        else:
+            self._log(f"FCD488s on {', '.join(found)}: pick one in the port list, then Connect",
+                      "info")
+
+    def _scan_ports(self) -> tuple[list[str], int]:
+        """Probe each USB-serial port; returns the ports where an FCD488 answered, and the
+        baud rate used."""
         self._refresh_ports()
         try:
             from serial.tools import list_ports
@@ -782,17 +812,7 @@ class MainWindow(QMainWindow):
                     found.append(port.device)
         finally:
             QApplication.restoreOverrideCursor()
-        if not found:
-            QMessageBox.information(self, APP_NAME, "No FCD488 answered on any USB-serial port."
-                                    "\n\nCheck the laser is powered, the cable and the baud "
-                                    f"rate ({baud}).")
-            return
-        self.port_combo.setCurrentIndex(self.port_combo.findData(found[0]))
-        if len(found) == 1:
-            self._connect()
-        else:
-            self._log(f"FCD488s on {', '.join(found)}: pick one in the port list, then Connect",
-                      "info")
+        return found, baud
 
     def _toggle_connection(self) -> None:
         if self.worker:
@@ -801,6 +821,8 @@ class MainWindow(QMainWindow):
             self._connect()
 
     def _connect(self, auto: bool = False) -> None:
+        if self.worker or self._scanning:
+            return    # one connection at a time: a second worker would fight over the port
         port = self.port_combo.currentData()
         self._auto_connecting = auto
         if not port:
@@ -1583,6 +1605,10 @@ class MainWindow(QMainWindow):
     # ======================================================================================
 
     def closeEvent(self, event) -> None:
+        if self._scanning:
+            event.ignore()        # Find laser is busy (under a second per port): then close
+            QTimer.singleShot(200, self.close)
+            return
         if self.worker:
             if not self._disconnect():
                 event.ignore()    # the user cancelled
