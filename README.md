@@ -152,6 +152,8 @@ These were written from the manual and haven't been tested against a laser yet:
 
 - `fcd488_control.py`: the GUI (PySide6 + pyqtgraph).
 - `fcd488_protocol.py`: serial transport, reply parsing, the `FCD488` driver and the simulator.
-- `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
   It has no GUI dependencies.
+- `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
+- `tools/qsp_experiment.py`, `tools/wsa_test.py`: bench experiments (they switch the laser on and off;
+  close the GUI first). `bench-data/`: their CSV results from 2026-12-14.
 - `test_fcd488_protocol.py`: unit tests (`python test_fcd488_protocol.py`).
