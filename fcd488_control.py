@@ -54,7 +54,7 @@ from fcd488_simulator import SimTransport, SimulatedFCD488
 from shutdown_guard import ShutdownGuard
 
 APP_NAME = "FCD488 Control"
-APP_VERSION = "1.0-beta (2026-10-03)"
+APP_VERSION = "1.0-beta (2026-12-15)"
 COMPANY = "Starlight Photonics"
 SUPPORT_EMAIL = "support@starlightphotonics.com"
 
