@@ -35,8 +35,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QFont
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
@@ -468,8 +468,9 @@ class MainWindow(QMainWindow):
         root.addWidget(split, 1)
 
         self._build_menus()
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._laser_off,
-                  context=Qt.ShortcutContext.ApplicationShortcut)
+        # Esc = LASER OFF, see eventFilter. Not a QShortcut: Qt switches a window's
+        # shortcuts off while one of its dialogs is open, and Esc must work then too.
+        QApplication.instance().installEventFilter(self)
 
     def _build_menus(self) -> None:
         self._build_sim_menu()
@@ -680,8 +681,7 @@ class MainWindow(QMainWindow):
         self.console_in = QLineEdit()
         self.console_in.setFont(mono)
         self.console_in.setPlaceholderText("Raw command, e.g. GA, GET_OP_HOUR, HELP  (↑/↓ history)")
-        self.console_in.returnPressed.connect(self._send_raw)
-        self.console_in.installEventFilter(self)    # Up/Down history: see eventFilter
+        self.console_in.returnPressed.connect(self._send_raw)    # Up/Down: see eventFilter
         self.send_btn = QPushButton("Send")
         self.send_btn.clicked.connect(self._send_raw)
         self.query_btn = QPushButton("Capture QUERY")
@@ -1277,7 +1277,7 @@ class MainWindow(QMainWindow):
             self.worker.submit("on")
 
     def _laser_off(self) -> None:
-        """LASER OFF button and Esc (anywhere in the app)."""
+        """LASER OFF button and Esc (anywhere in the app, see eventFilter)."""
         if self.worker:
             self._log("LASER_OFF", "cmd")
             self.worker.submit("off")
@@ -1350,8 +1350,24 @@ class MainWindow(QMainWindow):
         self.worker.submit("raw", text)
 
     def eventFilter(self, obj, event):
-        """Up / Down in the console input step through the command history."""
-        if obj is self.console_in and event.type() == event.Type.KeyPress and self.history:
+        """Installed on the whole application, for Esc = LASER OFF: in the main window, in
+        the Console's input box, and with any of this program's dialogs open (Esc then
+        also closes the dialog, as usual). The one place it can't reach is a file dialog
+        drawn by the operating system, which gets the keyboard itself.
+
+        An application-wide filter sees one key press several times: at the window, at the
+        widget that has the keyboard, and again at each parent the widget passes it up to.
+        Only the copy at the widget with the keyboard is acted on (it is the one Qt marks
+        "spontaneous" at a widget), so one press sends one LASER OFF.
+
+        Also: Up / Down in the console input step through the command history."""
+        if event.type() != QEvent.Type.KeyPress:
+            return super().eventFilter(obj, event)
+        if event.key() == Qt.Key.Key_Escape:
+            if obj.isWidgetType() and event.spontaneous() and not event.isAutoRepeat():
+                self._laser_off()
+            return super().eventFilter(obj, event)    # Esc still does what it normally does
+        if obj is self.console_in and self.history:
             if event.key() == Qt.Key.Key_Up:
                 self.history_pos = max(self.history_pos - 1, 0)
             elif event.key() == Qt.Key.Key_Down:
