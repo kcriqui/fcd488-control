@@ -25,4 +25,13 @@ if [ ! -f "$STAMP" ] || [ requirements.txt -nt "$STAMP" ]; then
     touch "$STAMP"
 fi
 
+# Qt 6.5+ needs libxcb-cursor0 to open windows under X11; without it Qt aborts with a long
+# "could not load the Qt platform plugin xcb" message. Say what to install instead.
+if [ -n "${DISPLAY:-}" ] && [ -z "${QT_QPA_PLATFORM:-}" ] && command -v ldconfig >/dev/null \
+        && ! ldconfig -p | grep -q 'libxcb-cursor\.so\.0'; then
+    echo "FCD488 Control needs the system library libxcb-cursor0. Install it with:" >&2
+    echo "    sudo apt install libxcb-cursor0" >&2
+    exit 1
+fi
+
 exec "$VENV/bin/python" fcd488_control.py "$@"
