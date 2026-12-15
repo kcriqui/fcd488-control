@@ -7,8 +7,12 @@ __pycache__/
 # PyInstaller output (the exe is published as a GitHub Release, not committed)
 build/
 *.spec
-dist/*.exe
+dist/
 
 # Session logs and CSV captures from the app
 logs/
 *.csv
+
+# Claude Code notes are kept privately (~/dev/claude-memory), linked here.
+# No trailing slash: git treats the link as a file.
+.claude/memory

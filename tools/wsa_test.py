@@ -1,6 +1,6 @@
 """Bench experiment: read GP, GC and QSP as fast as the link allows to see whether QSP field 2 (the live
-waveguide target) stops moving whenever QSP shows (wsaoff). Kevin's OK (2026-12-14): laser on/off
-and power steps, output into a power sensor. Sends only reads plus LON / LOFF / SM P; leaves the
+waveguide target) stops moving whenever QSP shows (wsaoff). Switches the laser on and off
+and steps the power: run it only with the output into a power sensor. Sends only reads plus LON / LOFF / SM P; leaves the
 power setpoint at 22 mW and always tries LOFF on the way out.
 
     python tools/wsa_test.py [/dev/ttyUSB0] [hold_minutes]

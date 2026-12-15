@@ -1,7 +1,7 @@
 """Bench experiment: log the QSP reply alongside the normal readbacks while the laser is
 switched on, stepped through power and current setpoints and switched off, to work out what
-QSP's seven numbers are. Kevin's OK (2026-12-14): laser on/off and mode changes, output into a
-power sensor. Sends only reads plus LON / LOFF / SM; restores the stored setpoints at the end
+QSP's seven numbers are. Switches the laser on and off and changes its mode: run it only with the output into a
+power sensor and the operator's OK. Sends only reads plus LON / LOFF / SM; restores the stored setpoints at the end
 and always tries LOFF on the way out.
 
     python tools/qsp_experiment.py [/dev/ttyUSB0]

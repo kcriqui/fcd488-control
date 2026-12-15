@@ -98,7 +98,7 @@ GS_FIELDS = ("ld_temp_sp", "ld_temp", "wgp_temp_sp", "wgp_temp", "base_temp",
              "raw19", "cur_limit", "pwr_limit", "phase")
 # Field 15 is the laser's run state (bench 2026-12-14; QUERY item 10 carries the same code):
 #   0 warming up after LASER ON (and before the first LASER ON); went 0 -> 5 exactly when the
-#     top rear LED stopped blinking red/green (confirmed by Kevin)
+#     top rear LED stopped blinking red/green (confirmed on two lasers)
 #   5 warmed up, power mode     2 running in current mode     1 stopped after LASER OFF
 GS_WARMING_UP, GS_POWER_MODE, GS_CURRENT_MODE, GS_STOPPED = 0, 5, 2, 1
 
@@ -322,8 +322,8 @@ class StabilityTracker:
         self._alarms: list[str] = []
 
     def update_status(self, status: dict, ld_sp: float | None, wgp_sp: float | None) -> None:
-        # Only the alarms count. Temperatures are deliberately not part of Stable (Kevin,
-        # 2026-12-14): the laser is stable when its output is, and it retunes the waveguide
+        # Only the alarms count. Temperatures are deliberately not part of Stable
+        # (2026-12-14): the laser is stable when its output is, and it retunes the waveguide
         # setpoint itself while running.
         self._alarms = list(status.get("alarms", []))
 
@@ -545,7 +545,7 @@ class SimTransport:
 # High-level driver
 # --------------------------------------------------------------------------
 
-# Kevin 2026-12-14: the real power limit is 22 mW, although GPL reports 25 mW. On the bench
+# Bench, 2026-12-14: the real power limit is 22 mW, although GPL reports 25 mW. On the bench
 # `SM P 25` was answered `ERROR: VALUE_RANGE`, output stayed at 22 mW, yet GM then reported
 # `MODE: P 25.00 mW`. So setpoints are capped here, whatever the laser reports.
 PWR_MAX_MW = 22.0

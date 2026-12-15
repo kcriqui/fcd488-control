@@ -265,7 +265,7 @@ class StabilityTests(unittest.TestCase):
         self.assertTrue(any("current drifting" in r for r in tr.reasons))
 
     def test_temperatures_do_not_block_stable(self):
-        # Stable depends on the output only (Kevin, 2026-12-14).
+        # Stable depends on the output only.
         tr = StabilityTracker()
         tr.update_status({"ld_temp": 20.0, "wgp_temp": 45.86, "alarms": []}, 20.0, 44.24)
         self.assertEqual(self.run_seq(tr, 0, 40, 20.0), STABLE)

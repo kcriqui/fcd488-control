@@ -1012,7 +1012,7 @@ class MainWindow(QMainWindow):
         # While the laser is on, the computer may not shut down, log out or sleep.
         self.shutdown_guard.set_active(self.is_connected and self._laser_is_on())
         # Highlight the button that matches the laser: solid colour with a heavy dark frame.
-        # The other keeps its colour, paler, so it still reads as available (Kevin).
+        # The other keeps its colour, paler, so it still reads as available.
         on = self.is_connected and self._laser_is_on()
         for b, color, tint, active in ((self.on_btn, GREEN, "#ceead6", self.is_connected and on),
                                        (self.off_btn, RED, "#fad2cf", self.is_connected and not on)):
@@ -1040,7 +1040,7 @@ class MainWindow(QMainWindow):
         if state == STABLE and before != STABLE:
             tts = self.tracker.time_to_stable
             text = f"Stable after {fmt_duration(tts)}" if first_stable else "Stable again"
-            self._log(text, "info")    # Console only: chart markers removed (Kevin, 2026-12-15)
+            self._log(text, "info")    # Console only: the chart has no markers
         self._show_state(t)
         if self.csv_writer:
             s = self.last_status
@@ -1191,7 +1191,7 @@ class MainWindow(QMainWindow):
         self.console_log = self.serial_log = None
 
     def _show_state(self, now: float) -> None:
-        """States for the user (Kevin, 2026-12-14):
+        """States for the user:
         FAULT     the laser reports an alarm (GET_ALARM)
         OFF       the laser is off
         WARMUP    on, and the laser reports it is warming up (GS field 15 = 0): TEC warm-up
@@ -1386,7 +1386,7 @@ class MainWindow(QMainWindow):
             <p>Version {APP_VERSION}</p>
             <p>Control and live monitoring for JDSU / Lumentum FCD488 488&nbsp;nm lasers
             over RS-232.</p>
-            <p>&copy; 2026 {COMPANY}. All rights reserved.<br>
+            <p>&copy; 2026 {COMPANY}. Released under the MIT License.<br>
             Support: <a href="mailto:{SUPPORT_EMAIL}">{SUPPORT_EMAIL}</a></p>
             <p><b>Laser safety:</b> the FCD488 is a Class 3B laser product. Follow your laser
             safety procedures and wear suitable eye protection whenever it can emit.</p>
