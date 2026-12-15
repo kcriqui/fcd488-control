@@ -44,7 +44,23 @@ Switching a log on or off takes effect at once, also while connected.
 | 10 | RS-232 ground | 5 |
 | 1–3 | Interlock: jumper to enable | – |
 
-Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 8N1, no flow control.
+Serial default is 19200 8N1, no flow control.
+
+### Power: +5 V, 4 A (4.5 to 5.5 V)
+
+![Back of the laser: the HD15 connector on the left, the 6-pin power plug on the right, with the red +5 V wire at the bottom left of the plug and the black ground wire directly above it](docs/images/power-connector.jpg)
+
+Power goes through the 6-pin connector (2 columns of 3) next to the HD15. Looking at the back of the laser, base plate down, with the plug's latch on the right:
+
+| | Left column (HD15 side) | Right column (latch side) |
+|---|---|---|
+| Top | pin 3: not connected | not connected |
+| Middle | **pin 2: ground** (black) | not connected |
+| Bottom | **pin 1: +5 V** (red) | not connected |
+
+![The unplugged power plug, seen from the side opposite the latch: the molded number 1 is above the red +5 V wire, the black ground wire is next to it in position 2, and position 3 is empty](docs/images/power-plug-pins.jpg)
+
+The pin numbers are the ones molded into the plug, on the side opposite the latch. **The manual's Table 2 has them the other way round** (pin 1 ground, pin 2 +5 V). The wiring shown here runs the laser, and a voltmeter confirms +5 V on pin 1 and ground on pin 2. "Not connected" describes this cable. Check your own cable with a meter before plugging it in: reversed power may damage the laser.
 
 ## What it does
 
