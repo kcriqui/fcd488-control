@@ -73,7 +73,7 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
   - *Power not in spec*: in power mode with emission on, power is more than ±3 % (min ±0.3 mW) off the setpoint for 5 s.
   - *Base plate running hot*: the base plate is at 40 °C or more (the laser's own limit is about 45 °C).
   - *Diode / waveguide temperature off setpoint*: more than ±0.5 °C from the setpoint for 10 s, from 60 s after LASER ON.
-- **Console.** Sends any raw command from the manual, e.g. `HELP`. `PWD` (service login) is blocked. **Capture QUERY** sends `QUERY` and prints it decoded per the manual's Table 10, labelled unverified.
+- **Console.** Sends any raw command from the manual, e.g. `HELP`. Blocked: `PWD` (service login), `SB` / `SET_BAUD` (changing the baud rate cuts the link) and the undocumented settings `SCM` / `SET_COMP_MODE`, `SLC`, `CSP`, `SLP` and `PSP` from the laser's `HELP` list, which haven't been tried and are a typing slip away from `SP`, `SC` and `SM`. **Capture QUERY** sends `QUERY` and prints it decoded per the manual's Table 10, labelled unverified.
 
 ## Polling
 

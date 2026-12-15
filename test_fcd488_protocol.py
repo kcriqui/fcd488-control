@@ -8,10 +8,11 @@ import unittest
 
 from fcd488_monitoring import (ALARM, OFF, RAMPING, SETTLING, STABLE, HealthMonitor,
                                StabilityCriteria, StabilityTracker, describe_alarm)
-from fcd488_protocol import (FCD488, LaserError, LinkError, clean_reply, decode_query,
+from fcd488_protocol import (BLOCKED_COMMANDS, FCD488, LaserError, LinkError, clean_reply,
+                             decode_query,
                              laser_enabled, parse_alarms, parse_gs, parse_mode, parse_number,
                              parse_qsp, warmup_done)
-from fcd488_simulator import SimTransport, SimulatedFCD488
+from fcd488_simulator import _ALIASES, SimTransport, SimulatedFCD488
 
 
 class ParsingTests(unittest.TestCase):
@@ -48,6 +49,22 @@ class ParsingTests(unittest.TestCase):
         for reply in ("ERROR: SYNTAX", "SYNTAX", "INTERNAL_ERROR"):
             with self.assertRaises(LaserError):
                 parse_alarms(reply)
+
+
+class BlockedCommandTests(unittest.TestCase):
+    def test_never_send_list_is_blocked(self):
+        # CLAUDE.md: never send these to a real laser; PWD is the service login.
+        for name in ("PWD", "SB", "SCM", "SLC", "CSP", "SLP", "PSP"):
+            self.assertIn(name, BLOCKED_COMMANDS)
+
+    def test_long_names_are_blocked_too(self):
+        for long_name, short_name in _ALIASES.items():
+            if short_name in BLOCKED_COMMANDS:
+                self.assertIn(long_name, BLOCKED_COMMANDS)
+
+    def test_everyday_commands_are_not_blocked(self):
+        for name in ("SP", "SC", "SM", "SE", "LON", "LOFF", "GA", "GS", "QSP", "QUERY", "HELP"):
+            self.assertNotIn(name, BLOCKED_COMMANDS)
 
 
 class StatusReadTests(unittest.TestCase):

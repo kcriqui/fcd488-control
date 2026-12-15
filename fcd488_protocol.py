@@ -53,8 +53,21 @@ DEFAULT_BAUD = 19200
 # Any of these words in a reply means the laser rejected the command.
 ERROR_TOKENS = ("VALUE_RANGE", "SYNTAX", "NO_PWD", "INTERNAL_ERROR", "ERROR")
 
-# The console refuses these. PWD is the service-mode login.
-BLOCKED_COMMANDS = ("PWD",)
+# Commands the Console refuses to send, with the reason shown. They are in the laser's HELP
+# list (bench) but not in the manual, and none has been sent to a real laser: a typing slip
+# next to SP, SC or SM must not be the first try. Long and short names are both listed;
+# SLC, CSP, SLP, PSP and PWD have no long name in HELP.
+BLOCKED_COMMANDS = {
+    "PWD": "the service login",
+    "SB": "changes the baud rate, which cuts this link",
+    "SET_BAUD": "changes the baud rate, which cuts this link",
+    "SCM": "an undocumented setting (SET_COMP_MODE)",
+    "SET_COMP_MODE": "an undocumented setting",
+    "SLC": "undocumented, probably a service or calibration setting",
+    "CSP": "undocumented, probably a service or calibration setting",
+    "SLP": "undocumented, probably a service or calibration setting",
+    "PSP": "undocumented, probably a service or calibration setting",
+}
 
 # The highest power setpoint the laser accepts. Bench 2026-12-14: GPL (power limit) reports
 # 25 mW, but "SM P 25" was answered "ERROR: VALUE_RANGE" and the output stayed at 22 mW.

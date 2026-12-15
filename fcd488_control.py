@@ -1283,12 +1283,13 @@ class MainWindow(QMainWindow):
             self.worker.submit("query")
 
     def _send_raw(self) -> None:
-        """Send the console's text as a raw command (PWD is refused)."""
+        """Send the console's text as a raw command (BLOCKED_COMMANDS are refused)."""
         text = self.console_in.text().strip()
         if not text or not self.worker:
             return
-        if text.split()[0].upper() in BLOCKED_COMMANDS:
-            self._log(f"{text.split()[0]} (service login) is blocked in this GUI", "warn")
+        name = text.split()[0].upper()
+        if name in BLOCKED_COMMANDS:
+            self._log(f"{name} is blocked in this program: {BLOCKED_COMMANDS[name]}", "warn")
             return
         odd = sorted({c for c in text if not (c.isascii() and c.isprintable())})
         if odd:
