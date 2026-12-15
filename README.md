@@ -1,9 +1,11 @@
 # FCD488 Control
 
 GUI for the JDSU (now Lumentum) **FCD488 / FCD488FC** 488 nm frequency-doubled diode lasers, for
-Windows and Linux. It was written in 2026 from the FCD488 User's Manual (JDSU 21097631 Rev 001, not
-included) and the laser's own `HELP` list, because the original JDSU GUI is no longer available, and
-it has been tested on two real FCD488s (firmware `Ver 2.21`).
+Windows and Linux. It replaces the original JDSU GUI, which is no longer available, and has been
+tested on two real FCD488s (firmware `Ver 2.21`).
+
+For the laser's commands, wiring and specifications, see the **FCD488 User's Manual** (JDSU 21097631),
+available from Lumentum; it isn't included here.
 
 > **Laser safety:** the FCD488 is a Class 3B laser product. Follow your laser safety procedures and
 > wear suitable eye protection whenever it can emit. This software can switch the laser on.
@@ -77,22 +79,19 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
   `python3-dbus`, standard on Mint/Ubuntu), so `reboot` in a terminal is refused too; on Windows it
   uses the standard shutdown-block reason (not yet tested on Windows). If the system terminates the
   app anyway, it turns the laser off on the way out. A crash or power cut can't be caught.
-- **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures (including the
-  live waveguide setpoint), alarms, warnings, state and the raw `QUERY`, `GS` and `QSP` replies.
-- **Show waveguide temperature** adds a plot under the chart: the waveguide temperature and its live
-  setpoint. The live setpoint comes from `QSP` (query setpoints) field 2, converted with a bench fit
-  (°C ≈ 0.009994 × count + 8.958); unlike `GWTS` it shows the laser's warm-up search, the small change it
-  makes for each output power (≈ 0.02 °C per mW) and a 0.03 °C dither while stable. Diode and base-plate
-  temperatures aren't plotted; they're watched and warned about instead.
-- **Status** is read every 3 s: base plate, diode and waveguide temperatures (with setpoints; the
-  waveguide's is the live one from `QSP`),
+- **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures, alarms,
+  warnings, state and the laser's raw status replies.
+- **Show waveguide temperature** adds a plot under the chart: the waveguide temperature and the
+  setpoint the laser is currently using (it retunes the waveguide during warm-up and while running).
+  Diode and base-plate temperatures aren't plotted; they're watched and warned about instead.
+- **Status** is read every 3 s: base plate, diode and waveguide temperatures with their setpoints,
   both TEC currents, interlock (open/closed, taken from `GET_ALARM`), alarms, operating hours and firmware.
 - **Laser panel:** the LASER ON and LASER OFF buttons, with the one that matches the laser highlighted,
   and a state; hover over it for details:
   - **OFF**: the laser is off.
-  - **WARMUP**: from LASER ON until the laser itself reports warm-up done (`GET_STATUS` field 15 leaves 0,
-    exactly when the top rear LED stops blinking red/green). This covers the TEC warm-up and the laser's stepped
-    start-up (8 → 18 → 3 → 22 mW with emission off between steps).
+  - **WARMUP**: from LASER ON until the laser itself reports warm-up done, which is when the top rear
+    LED stops blinking red/green. During warm-up the output steps through several levels and briefly
+    drops to zero; that's normal.
   - **CURRENT**: running in current mode (fixed diode current). Power isn't regulated, so it isn't
     checked against limits.
   - **SETTLING**: warmed up in power mode, but the power is outside this tool's limits.
@@ -119,39 +118,31 @@ Power: +5 V, 4 A, through the separate power connector. Serial default is 19200 
     off the setpoint for 5 s.
   - *Base plate running hot*: the base plate is at 40 °C or more (the laser's own limit is about 45 °C).
   - *Diode / waveguide temperature off setpoint*: more than ±0.5 °C from the setpoint for 10 s, from
-    60 s after LASER ON (the waveguide is compared with its live setpoint).
-- **Console.** Sends any raw command, e.g. `HELP` or the other commands it lists.
-  `PWD` (service login) is blocked. **Capture QUERY** sends `QUERY` and prints it decoded per
-  Table 10, labelled unverified.
+    60 s after LASER ON.
+- **Console.** Sends any raw command from the manual, e.g. `HELP`. `PWD` (service login) is blocked.
+  **Capture QUERY** sends `QUERY` and prints it decoded per the manual's Table 10, labelled unverified.
 
 ## Polling
 
-The fast poll (selectable 0.5–5 Hz) sends `GC` and `GP`. The slow poll sends
-`GBT GLT GWT GLTC GWTC GA`. On connect the GUI sends `SE OFF` (echo off) and reads
-`GV GOH GCL GPL GPS GCS GLTS GWTS GM`.
+The GUI reads current and power at the selected rate (0.5–5 Hz) and the temperatures, TEC currents,
+alarms and mode every 3 s. It never changes a setting unless you do.
 
-## Confirmed on real hardware, and still open
+## Tested, and still open
 
-Confirmed on two FCD488s (firmware `Ver 2.21`, December 2026):
+Tested on two FCD488s (firmware `Ver 2.21`, December 2026): connecting, ON/OFF, power and current
+mode, warm-up detection, alarms (interlock), the chart and logging.
 
-- Commands end with a bare CR; replies end with CR LF. There is no `>` prompt, and numbers come with
-  or without units (`0.0`, `0.0 mW`). Errors look like `ERROR: SYNTAX`.
-- Echo is off by default (`SE ON` turns it on; the GUI sends `SE OFF`).
-- `GET_STATUS` (`GS`) field 15 is a run code: 0 warming up, 5 ready in power mode, 2 current mode,
-  1 stopped. It leaves 0 exactly when the top rear LED stops blinking.
-- The power limit is 22 mW, although `GET_PWR_LIM` reports 25 mW (`SM P 25` gets `ERROR: VALUE_RANGE`).
-- The laser retunes its waveguide setpoint while running, so `GWTS` read at connect goes stale;
-  `QSP` field 2 gives the live value.
-- Operating hours (`GOH`) count only laser-on time.
+- The highest power setpoint the laser accepts is 22 mW, although it reports a 25 mW limit, so the
+  GUI caps power at 22 mW.
 - No serial number can be read over RS-232.
 
 Still open:
 
 1. **Alarm texts.** Only `CUR` and `INTERLOCK` appear in the manual. The base-plate and -5 V alarm
-   names are guesses, matched loosely (`BASE`/`PLATE`/`BP`/`BT` and `5V`/`NEG`/`VEE`). Add the real
-   texts to `_ALARM_CATALOG` in `fcd488_protocol.py` once seen.
-2. **`QUERY` (Table 10) scaling** for items 1, 5 and 6 isn't pinned down; `GS` and `QSP` cover most of it.
-3. **`GET_CUR_LIM`** read 850 mA on both lasers; the manual says 950 mA. The GUI uses what the laser reports.
+   names are guesses, matched loosely. Add the real texts to `_ALARM_CATALOG` in
+   `fcd488_protocol.py` once seen.
+2. **`QUERY`** decoding follows Table 10 and is partly unverified.
+3. The current limit read 850 mA on both lasers; the manual says 950 mA. The GUI uses what the laser reports.
 4. The shutdown guard is untested on Windows.
 
 ## Files
@@ -160,8 +151,8 @@ Still open:
 - `fcd488_protocol.py`: serial transport, reply parsing, the `FCD488` driver and the simulator.
   It has no GUI dependencies.
 - `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
-- `tools/qsp_experiment.py`, `tools/wsa_test.py`: bench experiments (they switch the laser on and off;
-  close the GUI first, and only with the output into a power sensor).
+- `tools/`: bench experiment scripts used during development (they switch the laser on and off;
+  close the GUI first, and run them only with the output into a power sensor).
 - `test_fcd488_protocol.py`: unit tests (`python test_fcd488_protocol.py`).
 
 ## License
