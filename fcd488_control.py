@@ -1580,10 +1580,21 @@ class MainWindow(QMainWindow):
         if not path:
             self.log_btn.setChecked(False)
             return
+        try:
+            # UTF-8, not the system's code page: a garbled byte in a raw reply is kept as
+            # the replacement mark U+FFFD (SerialTransport.transact), and the Windows code
+            # page (cp1252) can't write that mark, so the row write failed.
+            # Plain "utf-8", not "utf-8-sig": the mark is the only non-ASCII text the file
+            # can hold. The byte-order mark would let Excel show it properly (without it
+            # Excel shows three odd characters in its place), but a script reading the
+            # file would get "﻿timestamp" as the name of the first column.
+            self.csv_file = open(path, "w", newline="", encoding="utf-8", buffering=1)
+            self.csv_writer = csv.writer(self.csv_file)
+            self.csv_writer.writerow(self.CSV_HEADER)
+        except OSError as e:     # no permission, a folder that has gone, a full disk, ...
+            self._csv_failed(f"The CSV file could not be opened: {e}")
+            return
         self.settings.setValue("log_dir", path.rsplit("/", 1)[0])
-        self.csv_file = open(path, "w", newline="", buffering=1)
-        self.csv_writer = csv.writer(self.csv_file)
-        self.csv_writer.writerow(self.CSV_HEADER)
         self.log_btn.setText("Logging… (stop)")
         self._log(f"Logging to {path}", "info")
 
@@ -1592,20 +1603,34 @@ class MainWindow(QMainWindow):
         read. The raw QUERY, GS and QSP replies are kept for later analysis."""
         status = self.last_status
         info = self.info
-        self.csv_writer.writerow([
-            datetime.fromtimestamp(t).isoformat(timespec="milliseconds"),
-            f"{cur:.1f}", f"{pwr:.1f}", info.mode,
-            info.pwr_setpoint if info.mode == "P" else info.cur_setpoint,
-            status.get("base_temp"), status.get("ld_temp"), status.get("wgp_temp"),
-            status.get("wgp_target"),
-            " ".join(self.alarms) + (" (not read)" if self.alarms_unread else ""),
-            "; ".join(w.title for w in self.monitor.active),
-            self.display_state, status.get("query_raw"), status.get("gs_raw"),
-            status.get("qsp_raw")])
+        try:
+            self.csv_writer.writerow([
+                datetime.fromtimestamp(t).isoformat(timespec="milliseconds"),
+                f"{cur:.1f}", f"{pwr:.1f}", info.mode,
+                info.pwr_setpoint if info.mode == "P" else info.cur_setpoint,
+                status.get("base_temp"), status.get("ld_temp"), status.get("wgp_temp"),
+                status.get("wgp_target"),
+                " ".join(self.alarms) + (" (not read)" if self.alarms_unread else ""),
+                "; ".join(w.title for w in self.monitor.active),
+                self.display_state, status.get("query_raw"), status.get("gs_raw"),
+                status.get("qsp_raw")])
+        except OSError as e:     # the disk is full, a USB stick was pulled, ...
+            self._csv_failed(f"CSV logging stopped, the file could not be written: {e}")
+
+    def _csv_failed(self, message: str) -> None:
+        """Opening or writing the CSV failed: stop logging and say so. Left alone, the Log
+        button would stay pressed with nothing being recorded, and every later sample
+        would fail the same way."""
+        self._stop_csv_logging()
+        self._log(message, "error")
+        QMessageBox.warning(self, APP_NAME, message)
 
     def _stop_csv_logging(self) -> None:
         if self.csv_file:
-            self.csv_file.close()
+            try:
+                self.csv_file.close()
+            except OSError:      # the last buffered line couldn't be written either
+                pass
             self._log("CSV log closed", "info")
         self.csv_file = self.csv_writer = None
         self.log_btn.blockSignals(True)

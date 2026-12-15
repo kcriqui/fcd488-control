@@ -29,7 +29,7 @@ Logs go in the `logs` folder next to the exe or script. If that folder isn't wri
 
 - `YYYYMMDD_HHMMSS_<port>_console.log`: everything shown in the Console (commands, replies, state changes, alarms and warnings, with times), plus a header with the version, port and stability criteria. **On by default** (Settings → *Keep a console log*): it's small, and after a long unattended run it shows whether an anomaly came from the laser (an alarm, a warm-up restart, lost contact) or from something else.
 - `YYYYMMDD_HHMMSS_<port>_serial.log`: every command sent and the exact bytes received, with timing. About 2 MB per hour at 2 Hz. **Off by default** (Settings → *Keep a serial trace*); it's for debugging this program.
-- CSV chart data, if **Log to CSV** is on (it saves to the same folder by default).
+- CSV chart data, if **Log to CSV** is on (it saves to the same folder by default). The file is UTF-8. If it can't be opened or written, logging stops and a message says so.
 
 Switching a log on or off takes effect at once, also while connected.
 
