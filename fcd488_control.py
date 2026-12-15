@@ -1008,10 +1008,11 @@ class MainWindow(QMainWindow):
         only at the second status read in a row, in case one was taken mid-change. Bench: the
         status follows a command within about 0.1 s.
 
-        Interlock: while it is open the laser reports OFF, but it has only paused. It comes
-        back on by itself when the interlock closes, with no LASER ON (bench, 2026-12-15). So
-        a laser that was on still counts as on: the shutdown guard stays, and closing the
-        window still asks whether to turn it off. LASER OFF counts as off, as always."""
+        Interlock: opening it only pauses the laser, which comes back on by itself when the
+        interlock closes, unless LASER OFF is sent first (bench, 2026-12-15). So a paused
+        laser counts as on: the shutdown guard stays, and closing the window still asks.
+        laser_enabled() knows that from QSP; the check here covers a status read without a
+        QSP reply, where the GS run code just says stopped."""
         if interlock_open and self.switched_on and reported is False:
             reported = True
         if reported is None or reported == self.switched_on:

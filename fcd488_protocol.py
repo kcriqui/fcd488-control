@@ -269,10 +269,11 @@ def warmup_done(gs: dict | None) -> bool | None:
 #                       0x04 diode not driven (still set for the first seconds after LASER ON)
 #                       0x02 power loop active (power mode)
 #                       0x10 seen only during warm-up, while the waveguide temperature moves
-#                       0x80 interlock open: 133 (0x85) with the laser on when it opened
-#                            (bench 2026-12-15). 0x08 is clear then, yet the laser comes
-#                            back on by itself when the interlock closes.
-#                       0x01 always set; 0x20, 0x40 set except while the interlock is open
+#                       0x80 interlock open (bench 2026-12-15). Then 0x08 is clear, and
+#                            133 (0x85) = paused: the laser was on, and comes back on by
+#                                         itself when the interlock closes;
+#                            229 (0xE5) = off: after LASER OFF it stays off when it closes.
+#                       0x01 always set; 0x20, 0x40 set except while paused
 #   6 cur_sp_raw      the current setpoint, 4.096 counts per mA (12 bits, 4096 = 1000 mA).
 #   7 pwr_sp_raw      the power setpoint, 163.8 counts per mW (4095 = 25 mW).
 #
@@ -284,6 +285,8 @@ QSP_FIELDS = ("ld_sp_raw", "wgp_target_raw", "raw3", "pwr_full_scale", "status",
               "cur_sp_raw", "pwr_sp_raw")
 WGP_COUNTS_SLOPE_C, WGP_COUNTS_OFFSET_C = 0.009994, 8.958    # field 2 -> °C
 QSP_LASER_ENABLED = 0x08    # status bit: set by LASER ON, cleared by LASER OFF
+QSP_INTERLOCK_OPEN = 0x80   # status bit
+QSP_NOT_PAUSED = 0x60       # status bits: both clear while the open interlock pauses the laser
 
 
 def parse_qsp(reply: str) -> dict | None:
@@ -321,10 +324,15 @@ def laser_enabled(qsp: dict | None, gs: dict | None) -> bool | None:
     during warm-up. Without a QSP reply the GS run code is used: 1 is off, 5 and 2 are on,
     and 0 says nothing (it is "warming up", but was also seen before the first LASER ON).
 
+    A laser paused by an open interlock (status 133) counts as on: it starts emitting again
+    by itself when the interlock closes, unless LASER OFF is sent first (status 229).
+
     Bench (2026-12-15): the bit had changed at the first QSP read after LON and after LOFF,
     0.11 s later. A shutdown by the laser itself hasn't been seen."""
     if qsp is not None:
-        return bool(qsp["status"] & QSP_LASER_ENABLED)
+        status = qsp["status"]
+        paused = bool(status & QSP_INTERLOCK_OPEN) and not status & QSP_NOT_PAUSED
+        return bool(status & QSP_LASER_ENABLED) or paused
     if gs is not None:
         run_code = int(gs["run_code"])
         if run_code == RUN_STOPPED:

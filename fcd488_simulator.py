@@ -212,7 +212,7 @@ class SimulatedFCD488:
         status = (0x61 | (0x08 if self.on else 0) | (0x04 if self._current <= 1 else 0)
                   | (0x02 if self.on and self.mode == "P" else 0))
         if not self.interlock_closed:
-            status = 0x85    # bench, opened with the laser on; it resumes when closed
+            status = 0x85 if self.on else 0xE5    # bench: paused (resumes when closed) / off
         return (f"(qsp) 1100;{wgp_counts};3481;25;{status};{self.cur_sp * 4.096:.0f};"
                 f"{self.pwr_sp * 163.8:.0f}#\r\n(wsaon)#\r\n(winfoff)#")
 
