@@ -139,7 +139,11 @@ class SessionLog:
 
 class LaserWorker(QThread):
     connected = Signal(object)                # LaserInfo, once the laser has answered
-    sample = Signal(float, float, float)      # epoch time, current mA, power mW
+    # A reading: epoch time, monotonic time, current mA, power mW. Two clocks, because the
+    # computer's clock can be set while the program runs (the lab laptop's was 8 h off,
+    # then synced): the date and time are for the chart and the CSV, the monotonic time
+    # is for everything that measures how long something has lasted.
+    sample = Signal(float, float, float, float)
     status = Signal(object)                   # dict from FCD488.read_status()
     acked = Signal(str, object)               # action ("on", "off", "mode", "failed"), payload
     console = Signal(str, str)                # text, kind: cmd / reply / info / warn / error
@@ -186,7 +190,8 @@ class LaserWorker(QThread):
                 try:
                     if due == "sample":
                         next_fast = now + self.poll_interval
-                        self.sample.emit(time.time(), laser.read_current(), laser.read_power())
+                        self.sample.emit(time.time(), now, laser.read_current(),
+                                         laser.read_power())
                     elif due == "status":
                         next_slow = now + SLOW_POLL_S
                         self.status.emit(laser.read_status())
@@ -1023,7 +1028,7 @@ class MainWindow(QMainWindow):
             return self.tracker.state == OFF
         return not self.warmup_done
 
-    def _show_state(self, now: float) -> None:
+    def _show_state(self) -> None:
         """Set the state chip. The states, in order of precedence:
         FAULT     the laser reports an alarm (GET_ALARM)
         OFF       the laser is off
@@ -1054,7 +1059,9 @@ class MainWindow(QMainWindow):
         else:
             state = "SETTLING"
             if tracker.output_since is not None:
-                detail = f"{fmt_duration(now - tracker.output_since)} since output on · " + detail
+                # The tracker's times are monotonic (see LaserWorker.sample).
+                since_output = time.monotonic() - tracker.output_since
+                detail = f"{fmt_duration(since_output)} since output on · " + detail
         self.display_state = state
         self.state_chip.setText(state)
         self.state_chip.setStyleSheet(f"background:{STATE_COLORS[state]}; color:white;"
@@ -1086,25 +1093,29 @@ class MainWindow(QMainWindow):
     # Readings from the worker
     # ======================================================================================
 
-    def _on_sample(self, t: float, cur: float, pwr: float) -> None:
-        """A current/power reading (every poll)."""
+    def _on_sample(self, t: float, mono: float, cur: float, pwr: float) -> None:
+        """A current/power reading (every poll). t: when it was taken as date and time
+        (epoch seconds), for the chart and the CSV. mono: the same moment on the monotonic
+        clock, for the warnings and the Stable check, which measure durations: fed the
+        date and time, a clock set back 8 h kept Stable "collecting 30 s of data" for 8 h."""
         self.cur_label.setText(f"{cur:.1f} mA")
         self.pwr_label.setText(f"{pwr:.1f} mW")    # GP's resolution is 0.1 mW (bench)
         self.chart.add(t, cur, pwr)
         self.last_current = cur
         # No power warning during warm-up: the laser steps its own setpoint then.
-        self.monitor.update_sample(time.monotonic(), pwr, self.info.mode,
+        self.monitor.update_sample(mono, pwr, self.info.mode,
                                    self.info.pwr_setpoint,
                                    self._laser_is_on() and not self._warming_up())
         self._refresh_alerts()
         was_stable = self.tracker.state == STABLE
         first_time = self.tracker.time_to_stable is None
-        state = self.tracker.update_sample(t, cur, pwr, self.info.mode, self.info.pwr_setpoint)
+        state = self.tracker.update_sample(mono, cur, pwr, self.info.mode,
+                                           self.info.pwr_setpoint)
         if state == STABLE and not was_stable:
             text = f"Stable after {fmt_duration(self.tracker.time_to_stable)}" if first_time \
                 else "Stable again"
             self._log(text, "info")    # in the Console only: the chart has no markers
-        self._show_state(t)
+        self._show_state()
         if self.csv_writer:
             self._write_csv_row(t, cur, pwr)
 
@@ -1153,7 +1164,7 @@ class MainWindow(QMainWindow):
         self._refresh_alerts()
         self._update_laser_buttons()
         if self.is_connected:
-            self._show_state(time.time())
+            self._show_state()
 
     def _show_status_values(self, status: dict, wgp_setpoint: float | None) -> None:
         def fmt(value, unit, digits=2):
@@ -1225,7 +1236,7 @@ class MainWindow(QMainWindow):
                       f"{'mW' if mode == 'P' else 'mA'}", "info")
         if action in ("on", "off"):
             self._update_laser_buttons()
-            self._show_state(time.time())
+            self._show_state()
 
     # ======================================================================================
     # Alarms and warnings

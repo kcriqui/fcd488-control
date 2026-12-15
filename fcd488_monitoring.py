@@ -83,7 +83,9 @@ class HealthWarning:
 
 class HealthMonitor:
     """Turns readings into warnings. Each condition must last for a hold time before it
-    becomes a warning, and the warning clears as soon as the condition does."""
+    becomes a warning, and the warning clears as soon as the condition does. `now` is
+    monotonic seconds everywhere (time.monotonic()), so setting the computer's clock
+    can't stretch or cut a hold time."""
 
     BASE_WARN_C = 40.0        # the laser's own base-plate limit is 45 °C
     TEMP_TOL_C = 0.5          # diode / waveguide temperature vs setpoint
@@ -192,7 +194,10 @@ class StabilityTracker:
     fcd488_protocol.py); a slower drift of the 30-second average (316-324 mA over minutes)
     is not explained yet.
     Why temperatures aren't checked: the laser retunes the waveguide itself while running;
-    stable output is what matters."""
+    stable output is what matters.
+
+    The times passed in must come from a clock that never jumps (time.monotonic()), not
+    the date and time: the hold period and the sample window are differences of them."""
 
     def __init__(self, criteria: StabilityCriteria | None = None):
         self.criteria = criteria or StabilityCriteria()
@@ -215,7 +220,8 @@ class StabilityTracker:
 
     def update_sample(self, now: float, current: float, power: float,
                       mode: str, pwr_setpoint: float) -> str:
-        """Add one reading and return the new state."""
+        """Add one reading and return the new state. now: monotonic seconds (see the
+        class docstring)."""
         c = self.criteria
         if power < c.min_output_mw:
             # No output: off, still warming up, between start-up passes, or interlocked.
