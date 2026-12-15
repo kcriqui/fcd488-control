@@ -14,9 +14,28 @@ cd "$(dirname "$(readlink -f "$0")")"
 VENV=.venv
 STAMP="$VENV/.requirements-installed"
 
-if [ ! -x "$VENV/bin/python" ]; then
+# The environment is usable once it is a real one (pyvenv.cfg: without that file its python
+# is just the system's) with its own python and a pip that runs. This is only asked until
+# the packages have been installed (the stamp file): from then on it has worked once, and
+# later starts don't pay for the check.
+venv_usable() {
+    [ -f "$VENV/pyvenv.cfg" ] && [ -x "$VENV/bin/python" ] \
+        && "$VENV/bin/python" -m pip --version >/dev/null 2>&1
+}
+
+if [ ! -f "$STAMP" ] && ! venv_usable; then
     echo "Setting up $VENV (first run)..."
-    python3 -m venv "$VENV"
+    # Without the python3-venv package, "python3 -m venv" stops half-way and leaves a
+    # .venv that has python but no pip. Such a leftover (from this run or an earlier one)
+    # is removed, or every later run would skip this step and then fail at pip.
+    rm -rf "$VENV"
+    if ! python3 -m venv "$VENV"; then
+        rm -rf "$VENV"
+        echo "Could not create the Python environment. On Mint/Ubuntu, install venv with:" >&2
+        echo "    sudo apt install python3-venv" >&2
+        echo "then run ./run.sh again." >&2
+        exit 1
+    fi
 fi
 if [ ! -f "$STAMP" ] || [ requirements.txt -nt "$STAMP" ]; then
     echo "Installing the Python packages from requirements.txt..."
