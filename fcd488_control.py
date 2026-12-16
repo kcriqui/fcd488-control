@@ -77,6 +77,9 @@ OFF_NOT_CONFIRMED = (f"LASER OFF was not acknowledged ({OFF_ATTEMPTS} attempts).
 MAKE_SURE_IT_IS_OFF = ("To be sure it is off, switch off its power supply. Opening the interlock "
                        "(HD15 pins 1-3) stops the light too, but the laser comes back on by "
                        "itself when the interlock closes.")
+# Windows kills a program about 5 s after telling it the session is ending. Wait less than
+# that for the worker to finish its read in progress (up to ~1 s) and send LASER OFF.
+SESSION_END_WAIT_MS = 4000
 
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}     # chart history
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}   # seconds per poll
@@ -158,6 +161,7 @@ class LaserWorker(QThread):
         self.jobs: queue.Queue = queue.Queue()
         self._running = True
         self._off_before_closing = False
+        self.off_acknowledged: bool | None = None   # the last LASER OFF: did the laser answer OK?
 
     def submit(self, action: str, *args) -> None:
         """Queue a job: "on", "off", ("mode", mode, value), ("raw", text) or "query"."""
@@ -259,12 +263,14 @@ class LaserWorker(QThread):
     def _laser_off(self, laser: FCD488) -> bool:
         """Send LASER OFF until the laser acknowledges it (OFF_ATTEMPTS at most). True if it
         did; each failed attempt is written to the Console."""
+        self.off_acknowledged = False
         for attempt in range(1, OFF_ATTEMPTS + 1):
             try:
                 laser.laser_off()
             except (LinkError, LaserError) as e:
                 self.console.emit(f"LASER OFF, attempt {attempt} of {OFF_ATTEMPTS}: {e}", "error")
             else:
+                self.off_acknowledged = True
                 self.acked.emit("off", None)
                 return True
         return False
@@ -1709,6 +1715,25 @@ class MainWindow(QMainWindow):
             self.close()
         QTimer.singleShot(5000, self._quit_now)   # don't hang if the laser doesn't answer
 
+    def on_about_to_quit(self) -> None:
+        """The application is quitting with the laser link still open. This is how Windows
+        ends the program when it shuts down, restarts or signs out regardless (the user
+        chose "Restart anyway", or the shutdown was forced): Qt gets WM_ENDSESSION, emits
+        aboutToQuit, and the process is killed as soon as this returns, about 5 s at most.
+        The event loop no longer runs, so turn the laser off and wait for it right here.
+        A normal close never gets here with a worker: the window only closes once the
+        worker has finished."""
+        worker = self.worker
+        if worker is None or self._terminating or not worker.isRunning():
+            return
+        self._log("Closed by the system: turning the laser off", "warn")
+        worker.stop(turn_off=True)
+        finished = worker.wait(SESSION_END_WAIT_MS)
+        if finished and worker.off_acknowledged:
+            self._log("The laser acknowledged LASER OFF", "info")
+        else:
+            self._log("LASER OFF was not acknowledged in time: the laser may still be on", "error")
+
     def _quit_now(self) -> None:
         """Quit although the worker hasn't finished (only after terminate_safely's 5 s).
         It is told to stop and given a moment, for the reason given in _on_closed."""
@@ -1720,12 +1745,14 @@ class MainWindow(QMainWindow):
 
 
 def install_session_handlers(app: QApplication, window: MainWindow) -> None:
-    """Refuse log-out/shutdown while the laser is on; turn it off if the system kills us.
+    """Refuse log-out/shutdown while the laser is on; turn it off if the system kills us
+    (Linux: SIGTERM/SIGHUP; Windows: WM_ENDSESSION, which Qt turns into aboutToQuit).
 
     Python runs signal handlers only between Python bytecodes, not while Qt's event loop
     waits in C++. The banner timer calls Python every second, so a SIGTERM is handled
     within a second."""
     app.commitDataRequest.connect(window.on_session_end)
+    app.aboutToQuit.connect(window.on_about_to_quit)
     for name in ("SIGTERM", "SIGHUP"):           # SIGHUP doesn't exist on Windows
         if hasattr(signal, name):
             signal.signal(getattr(signal, name),
