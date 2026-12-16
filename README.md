@@ -19,7 +19,7 @@ pip install -r requirements.txt
 python fcd488_control.py
 ```
 
-For a Windows build that needs no Python, run `build_exe.bat`. It makes the folder `dist\FCD488 Control` and a zip of it, `dist\FCD488-Control-windows.zip`. Unzip it anywhere and start `FCD488 Control.exe`; the `_internal` folder must stay next to it. It is a folder and not a single-file exe on purpose: a single-file exe runs as two processes, and Windows then restarts or shuts down without warning while the laser is on.
+On Windows no Python is needed: download the zip from the [latest release](https://github.com/kcriqui/fcd488-control/releases/latest), unzip it anywhere and start `FCD488 Control.exe`; the `_internal` folder must stay next to it. To build that zip yourself, run `build_exe.bat`: it makes the folder `dist\FCD488 Control` and `dist\FCD488-Control-windows.zip`. It is a folder and not a single-file exe on purpose: a single-file exe runs as two processes, and Windows then restarts or shuts down without warning while the laser is on.
 
 For development, `python fcd488_control.py --simulator` adds a **Simulator (no hardware)** port and a **Simulator** menu (interlock, base-plate alarm, restart warm-up). Users don't see either. **Help → About** shows the version, support contact and credits.
 
