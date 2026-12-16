@@ -120,6 +120,17 @@ def log_dir() -> Path:
     return Path.cwd()
 
 
+def licenses_dir() -> Path | None:
+    """The folder with the licence texts of the software packaged with the program: next
+    to the executable, or the copy inside a single-file build. None when run from source."""
+    if not getattr(sys, "frozen", False):
+        return None
+    for base in (Path(sys.executable).parent, Path(getattr(sys, "_MEIPASS", sys.executable))):
+        if (base / "licenses" / "THIRD-PARTY-NOTICES.txt").is_file():
+            return base / "licenses"
+    return None
+
+
 class SessionLog:
     """An append-only text log that any thread may write to."""
 
@@ -1493,6 +1504,10 @@ class MainWindow(QMainWindow):
 
     def _about(self) -> None:
         from PySide6 import __version__ as pyside_version
+        folder = licenses_dir()
+        licences = ("" if folder is None else
+                    f'<br>Their licences, and a list of everything packaged with the program, are in the '
+                    f'<a href="{QUrl.fromLocalFile(str(folder)).toString()}">licenses folder</a>.')
         QMessageBox.about(self, f"About {APP_NAME}", f"""
             <h3>{APP_NAME}</h3>
             <p>Version {APP_VERSION}</p>
@@ -1506,7 +1521,7 @@ class MainWindow(QMainWindow):
             Provided as is, without warranty.</p>
             <p style="color:{GREY}">Developed by {COMPANY} with the help of Claude (Anthropic).<br>
             Built with Python, Qt for Python (PySide6, LGPL&nbsp;v3), pyqtgraph (MIT),
-            pySerial (BSD) and NumPy (BSD).</p>
+            pySerial (BSD) and NumPy (BSD).{licences}</p>
             <p style="color:{GREY}">Python {platform.python_version()},
             PySide6 {pyside_version}, {platform.system()} {platform.release()}</p>""")
 
