@@ -51,7 +51,7 @@ from fcd488_protocol import (BAUD_RATES, BLOCKED_COMMANDS, DEFAULT_BAUD, EOL, FC
                              LaserError, LaserInfo, LinkError, SerialTransport, decode_query,
                              probe_port)
 from fcd488_simulator import SimTransport, SimulatedFCD488
-from shutdown_guard import ShutdownGuard
+from shutdown_guard import ShutdownGuard, SuspendWatch
 
 APP_NAME = "FCD488 Control"
 APP_VERSION = "1.0-beta (2026-12-15)"
@@ -80,6 +80,8 @@ MAKE_SURE_IT_IS_OFF = ("To be sure it is off, switch off its power supply. Openi
 # Windows kills a program about 5 s after telling it the session is ending. Wait less than
 # that for the worker to finish its read in progress (up to ~1 s) and send LASER OFF.
 SESSION_END_WAIT_MS = 4000
+# Windows waits about 2 s for programs when the computer is told to sleep.
+SUSPEND_WAIT_S = 1.8
 
 WINDOWS = {"1 min": 60, "10 min": 600, "1 h": 3600, "All": None}     # chart history
 POLL_RATES = {"0.5 Hz": 2.0, "1 Hz": 1.0, "2 Hz": 0.5, "5 Hz": 0.2}   # seconds per poll
@@ -1734,6 +1736,33 @@ class MainWindow(QMainWindow):
         else:
             self._log("LASER OFF was not acknowledged in time: the laser may still be on", "error")
 
+    def on_system_suspend(self) -> None:
+        """Windows is putting the computer to sleep or into hibernation because the user
+        asked for it (Start menu, power button, closing the lid). A program can't refuse
+        that; Windows gives it about 2 s. Turn the laser off in that time, so it isn't
+        left on with nothing watching it. The session stays open: after waking, the
+        program carries on and shows the laser as off."""
+        worker = self.worker
+        if worker is None or not worker.isRunning() or not self.shutdown_guard.active:
+            return
+        self._log("The computer is going to sleep: turning the laser off", "warn")
+        worker.off_acknowledged = None
+        worker.submit("off")
+        # The event loop doesn't run while Windows waits for this to return. The worker
+        # sends LASER OFF after the read it is in the middle of (up to ~1 s).
+        deadline = time.monotonic() + SUSPEND_WAIT_S
+        while (worker.off_acknowledged is not True and worker.isRunning()
+               and time.monotonic() < deadline):
+            time.sleep(0.01)
+        if worker.off_acknowledged:
+            self._log("The laser acknowledged LASER OFF", "info")
+        else:
+            self._log("LASER OFF was not acknowledged before the computer went to sleep: "
+                      "the laser may still be on", "error")
+
+    def on_system_resume(self) -> None:
+        self._log("The computer woke up from sleep", "info")
+
     def _quit_now(self) -> None:
         """Quit although the worker hasn't finished (only after terminate_safely's 5 s).
         It is told to stop and given a moment, for the reason given in _on_closed."""
@@ -1747,12 +1776,16 @@ class MainWindow(QMainWindow):
 def install_session_handlers(app: QApplication, window: MainWindow) -> None:
     """Refuse log-out/shutdown while the laser is on; turn it off if the system kills us
     (Linux: SIGTERM/SIGHUP; Windows: WM_ENDSESSION, which Qt turns into aboutToQuit).
+    Windows: also turn it off when the computer is put to sleep, which can't be refused.
 
     Python runs signal handlers only between Python bytecodes, not while Qt's event loop
     waits in C++. The banner timer calls Python every second, so a SIGTERM is handled
     within a second."""
     app.commitDataRequest.connect(window.on_session_end)
     app.aboutToQuit.connect(window.on_about_to_quit)
+    if sys.platform == "win32":
+        window.suspend_watch = SuspendWatch(window.on_system_suspend, window.on_system_resume)
+        app.installNativeEventFilter(window.suspend_watch)
     for name in ("SIGTERM", "SIGHUP"):           # SIGHUP doesn't exist on Windows
         if hasattr(signal, name):
             signal.signal(getattr(signal, name),

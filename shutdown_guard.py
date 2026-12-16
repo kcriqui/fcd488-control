@@ -15,7 +15,8 @@ during log-out, so its "turn the laser off?" prompt never ran. While the guard i
   restarting", this app and the reason, with Cancel and "Restart anyway".
   SetThreadExecutionState holds off the sleep Windows starts by itself when the computer
   is idle. A sleep the user asks for (Start menu, power button, closing the lid) can't
-  be refused by a program on Windows.
+  be refused by a program on Windows: SuspendWatch tells the GUI when Windows announces
+  it, and the GUI turns the laser off in the 2 s Windows allows.
   Tested in a Windows 11 virtual machine (2026-12-15). The block only works when the
   program is a single process: Windows closes a windowless parent process at once and
   its child goes with it, so a PyInstaller --onefile exe (bootloader + program) or a
@@ -30,7 +31,7 @@ import subprocess
 import sys
 import threading
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Signal
 
 REASON = "Laser is on: turn it off in FCD488 Control first"
 
@@ -138,3 +139,36 @@ class ShutdownGuard(QObject):
             user32.ShutdownBlockReasonDestroy(hwnd)
             kernel32.SetThreadExecutionState(_ES_CONTINUOUS)
             self.note.emit("Shutdown and sign-out no longer blocked")
+
+
+class SuspendWatch(QAbstractNativeEventFilter):
+    """Windows only: calls on_suspend() when Windows announces that the computer is going
+    to sleep or hibernate, and on_resume() when it is awake again. Install it with
+    QApplication.installNativeEventFilter and keep a reference to it.
+
+    Windows sends WM_POWERBROADCAST to every top-level window, also Qt's hidden ones, so
+    each notice arrives several times: only the first one of each kind is passed on."""
+
+    _WM_POWERBROADCAST = 0x0218
+    _PBT_APMSUSPEND = 0x0004
+    _PBT_APMRESUMEAUTOMATIC = 0x0012
+
+    def __init__(self, on_suspend, on_resume):
+        super().__init__()
+        self.on_suspend, self.on_resume = on_suspend, on_resume
+        self.suspended = False
+
+    def nativeEventFilter(self, event_type, message):
+        try:
+            from ctypes import wintypes
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == self._WM_POWERBROADCAST:
+                if msg.wParam == self._PBT_APMSUSPEND and not self.suspended:
+                    self.suspended = True
+                    self.on_suspend()
+                elif msg.wParam == self._PBT_APMRESUMEAUTOMATIC and self.suspended:
+                    self.suspended = False
+                    self.on_resume()
+        except Exception:      # never let this break the program's message handling
+            pass
+        return False, 0
