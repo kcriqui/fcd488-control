@@ -24,6 +24,7 @@ Each connection can write a console log and a raw serial trace to the logs folde
 from __future__ import annotations
 
 import csv
+import os
 import platform
 import queue
 import re
@@ -1797,6 +1798,16 @@ def install_session_handlers(app: QApplication, window: MainWindow) -> None:
 # ==========================================================================================
 
 def main() -> None:
+    if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
+        # A packaged build is started with LD_LIBRARY_PATH pointing at its own copies of
+        # system libraries. This process has read it already; the programs it starts (the
+        # file manager for "Open logs folder", the shutdown guard's helper) must not get
+        # it, or they load our libraries in place of the system's.
+        before = os.environ.get("LD_LIBRARY_PATH_ORIG")
+        if before is None:
+            os.environ.pop("LD_LIBRARY_PATH", None)
+        else:
+            os.environ["LD_LIBRARY_PATH"] = before
     pg.setConfigOptions(antialias=True, background="w", foreground="#202124")
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
