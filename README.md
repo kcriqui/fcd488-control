@@ -95,7 +95,7 @@ The pin numbers are the ones molded into the plug, on the side opposite the latc
   - *Power not in spec*: in power mode with emission on, power is more than ±3 % (min ±0.3 mW) off the setpoint for 5 s.
   - *Base plate running hot*: the base plate is at 40 °C or more (the laser's own limit is about 45 °C).
   - *Diode / waveguide temperature off setpoint*: more than ±0.5 °C from the setpoint for 10 s, from 60 s after LASER ON.
-- **Console.** Sends any raw command from the manual, e.g. `HELP`. Blocked: `PWD` (service login), `SB` / `SET_BAUD` (changing the baud rate cuts the link) and the undocumented settings `SCM` / `SET_COMP_MODE`, `SLC`, `CSP`, `SLP` and `PSP` from the laser's `HELP` list, which haven't been tried and are a typing slip away from `SP`, `SC` and `SM`. **Capture QUERY** sends `QUERY` and prints it decoded per the manual's Table 10, labelled unverified.
+- **Console.** Sends any raw command from the manual, e.g. `HELP`. Blocked: `PWD` (super user login for restricted commands), `SB` / `SET_BAUD` (changing the baud rate cuts the link), `SLC` (sets the diode current in raw units and changes to current mode) and the undocumented settings `SCM` / `SET_COMP_MODE`, `CSP`, `SLP` and `PSP` from the laser's `HELP` list. None of these has been tried on a real laser, and most are a typing slip away from `SP`, `SC` and `SM`. **Capture QUERY** sends `QUERY` and prints it decoded per the manual's Table 10, labelled unverified.
 
 ## Polling
 

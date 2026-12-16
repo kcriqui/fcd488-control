@@ -3,7 +3,7 @@
 GUI (Python, PySide6 + pyqtgraph) to control JDSU/Lumentum FCD488 488 nm lasers over RS-232 and chart diode current and output power live. Runs on Windows and Linux, from source or as the packaged builds in the GitHub releases; tested from source on two real FCD488s (firmware Ver 2.21).
 
 ## Rules
-- **Never send** `SB` (changes the baud rate) or `SCM`, `SLC`, `CSP`, `SLP`, `PSP` (probably service/calibration settings) to a real laser. The GUI's Console blocks these and `PWD` (`BLOCKED_COMMANDS`).
+- **Never send** `SB` (changes the baud rate), `SLC` (sets the diode current in raw units) or `SCM`, `CSP`, `SLP`, `PSP` (undocumented, probably service/calibration settings) to a real laser. The GUI's Console blocks these and `PWD` (`BLOCKED_COMMANDS`).
 - Switching a real laser on/off or changing its setpoints needs the operator's OK for that session; read-only queries don't. The laser is Class 3B.
 - Anything not confirmed on a real laser stays labelled unverified.
 - Run `python3 test_fcd488_protocol.py` before committing protocol changes (stdlib only, no hardware).

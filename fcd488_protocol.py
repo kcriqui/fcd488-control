@@ -59,17 +59,20 @@ DEFAULT_BAUD = 19200
 # Any of these words in a reply means the laser rejected the command.
 ERROR_TOKENS = ("VALUE_RANGE", "SYNTAX", "NO_PWD", "INTERNAL_ERROR", "ERROR")
 
-# Commands the Console refuses to send, with the reason shown. They are in the laser's HELP
-# list (bench) but not in the manual, and none has been sent to a real laser: a typing slip
-# next to SP, SC or SM must not be the first try. Long and short names are both listed;
-# SLC, CSP, SLP, PSP and PWD have no long name in HELP.
+# Commands the Console refuses to send, with the reason shown. All are in the laser's HELP
+# list (bench), and none has been sent to a real laser: a typing slip next to SP, SC or SM
+# must not be the first try. The manual documents SET_BAUD, lists SLC in its command summary
+# (Table 8: sets the pump diode current and changes to current mode, "scale =
+# current/0.0005") and mentions PWD only as the super user login that restricted commands
+# need. SCM, CSP, SLP and PSP aren't in it. Long and short names are both listed; SLC, CSP,
+# SLP, PSP and PWD have no long name in HELP.
 BLOCKED_COMMANDS = {
-    "PWD": "the service login",
+    "PWD": "the super user login for restricted commands",
     "SB": "changes the baud rate, which cuts this link",
     "SET_BAUD": "changes the baud rate, which cuts this link",
     "SCM": "an undocumented setting (SET_COMP_MODE)",
     "SET_COMP_MODE": "an undocumented setting",
-    "SLC": "undocumented, probably a service or calibration setting",
+    "SLC": "sets the diode current in raw units and changes to current mode",
     "CSP": "undocumented, probably a service or calibration setting",
     "SLP": "undocumented, probably a service or calibration setting",
     "PSP": "undocumented, probably a service or calibration setting",
