@@ -2,6 +2,10 @@
 
 GUI for the JDSU (now Lumentum) **FCD488 / FCD488FC** 488 nm frequency-doubled diode lasers, for Windows and Linux. It replaces the original JDSU GUI, which is no longer available, and has been tested on two real FCD488s (firmware `Ver 2.21`).
 
+![The FCD488 Control window: laser on and stable, with the chart of diode current and output power](docs/images/screenshot.png)
+
+*The program running on its built-in simulator (no laser connected), on Linux.*
+
 For the laser's commands, wiring and specifications, see the **FCD488 User's Manual** (JDSU 21097631), available from Lumentum; it isn't included here.
 
 > **Laser safety:** the FCD488 is a Class 3B laser product. Follow your laser safety procedures and wear suitable eye protection whenever it can emit. This software can switch the laser on.
