@@ -7,6 +7,7 @@ __pycache__/
 # PyInstaller output (the exe is published as a GitHub Release, not committed)
 build/
 *.spec
+!linux.spec
 dist/
 
 # Session logs and CSV captures from the app

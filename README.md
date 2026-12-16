@@ -25,6 +25,8 @@ python fcd488_control.py
 
 On Windows no Python is needed: download the zip from the [latest release](https://github.com/kcriqui/fcd488-control/releases/latest), unzip it anywhere and start `FCD488 Control.exe`; the `_internal` folder must stay next to it. To build that zip yourself, run `build_exe.bat`: it makes the folder `dist\FCD488 Control` and `dist\FCD488-Control-windows.zip`. It is a folder and not a single-file exe on purpose: a single-file exe runs as two processes, and Windows then restarts or shuts down without warning while the laser is on.
 
+A single-file Linux program that needs no Python can be built with `./build_linux.sh` on Debian, Ubuntu or Mint. It makes `dist/FCD488-Control` (one executable file), the `licenses` folder for it, and a `.tar.gz` of both. The file carries its own Qt and X11 libraries, so `libxcb-cursor0` isn't needed; serial-port access (the `dialout` group) still is. It runs on systems at least as new as the one it was built on (built on Mint 22 or Ubuntu 24.04: glibc 2.38 or newer). On Linux one file is fine: the shutdown guard and LASER OFF on a forced close work the same as from source. It isn't in the releases yet.
+
 For development, `python fcd488_control.py --simulator` adds a **Simulator (no hardware)** port and a **Simulator** menu (interlock, base-plate alarm, restart warm-up). Users don't see either. **Help → About** shows the version, support contact and credits.
 
 ## Logs
@@ -112,6 +114,7 @@ Still open:
 2. **`QUERY`** decoding follows Table 10 and is partly unverified.
 3. The current limit read 850 mA on both lasers; the manual says 950 mA. The GUI uses what the laser reports.
 4. **Windows** was tested in a Windows 11 virtual machine against a simulated laser on a serial port (December 2026), not yet with a real laser: the build, the self-test, connecting, ON/OFF, the port lock, CSV logging, and the shutdown guard (restart blocked, LASER OFF on *Restart anyway* and on a forced restart, sleep held off). LASER OFF on going to sleep was tested with Windows' sleep notice sent to the program by a script, because that machine can't sleep. Signing out and Find laser weren't tried there.
+5. **The single-file Linux build** was tested on Linux Mint 22.3 (X11) with the built-in simulator only: the self-test, the shutdown and log-out blocks, and LASER OFF on SIGTERM and SIGHUP. Not tried: a real laser, a Wayland desktop, another distribution. Its file dialogs are Qt's own, not the desktop's.
 
 ## Files
 
@@ -122,7 +125,8 @@ Still open:
 - `fcd488_monitoring.py`: alarm descriptions, the warnings this tool works out, and the Stable check. No GUI dependencies.
 - `fcd488_simulator.py`: a simulated laser for development and tests (`--simulator`, `--selftest`).
 - `run.sh`: starts the program on Linux, setting up `.venv` on the first run.
-- `build_exe.bat`: builds the Windows folder and zip. `collect_licenses.py` is its last step: it takes out the Qt parts the program doesn't use and adds the `licenses` folder, using the texts in `third-party-licenses/` for the packages that ship none.
+- `build_exe.bat`: builds the Windows folder and zip. `build_linux.sh` builds the single-file Linux program, from the recipe `linux.spec`.
+- `collect_licenses.py`: used by both builds. It takes out what PyInstaller bundles but the program doesn't use (some of it GPL-only) and makes the `licenses` folder, using the texts in `third-party-licenses/` for the packages that ship none.
 - `docs/sapphire-commands.md`: the Coherent Sapphire serial commands the FCD488 also accepts.
 - `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
 - `tools/`: bench experiment scripts used during development (they switch the laser on and off; close the GUI first, and run them only with the output into a power sensor).
@@ -130,4 +134,4 @@ Still open:
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Copyright © 2026 Starlight Photonics. The Windows build also contains Python (PSF License), Qt and Qt for Python (PySide6, LGPL v3), pyqtgraph (MIT), pySerial (BSD), NumPy (BSD) and colorama (BSD); their licence texts and a list are in its `licenses` folder.
+MIT, see [LICENSE](LICENSE). Copyright © 2026 Starlight Photonics. The Windows and Linux builds also contain Python (PSF License), Qt and Qt for Python (PySide6, LGPL v3), pyqtgraph (MIT), pySerial (BSD), NumPy (BSD) and colorama (BSD), and the Linux build a number of system libraries from the distribution it was built on; the licence texts and a list are in each build's `licenses` folder.
