@@ -19,7 +19,7 @@ pip install -r requirements.txt
 python fcd488_control.py
 ```
 
-To get a standalone `FCD488 Control.exe`, run `build_exe.bat`. The output goes in `dist\`.
+For a Windows build that needs no Python, run `build_exe.bat`. It makes the folder `dist\FCD488 Control` and a zip of it, `dist\FCD488-Control-windows.zip`. Unzip it anywhere and start `FCD488 Control.exe`; the `_internal` folder must stay next to it. It is a folder and not a single-file exe on purpose: a single-file exe runs as two processes, and Windows then restarts or shuts down without warning while the laser is on.
 
 For development, `python fcd488_control.py --simulator` adds a **Simulator (no hardware)** port and a **Simulator** menu (interlock, base-plate alarm, restart warm-up). Users don't see either. **Help → About** shows the version, support contact and credits.
 
@@ -33,7 +33,7 @@ Logs go in the `logs` folder next to the exe or script. If that folder isn't wri
 
 Switching a log on or off takes effect at once, also while connected.
 
-`"FCD488 Control.exe" --selftest` runs the simulator for about 12 s and writes `logs\selftest_result.txt` (PASS/FAIL, with each check; the exit code is 0 or 1). It passes if the simulated laser came on, gave output and was switched off again, and the run's two log files were written. It's a quick check that the exe works on a new PC. Built exes are attached to the GitHub Releases.
+`"FCD488 Control.exe" --selftest` runs the simulator for about 12 s and writes `logs\selftest_result.txt` (PASS/FAIL, with each check; the exit code is 0 or 1). It passes if the simulated laser came on, gave output and was switched off again, and the run's two log files were written. It's a quick check that the exe works on a new PC.
 
 ## Wiring (HD15 on the laser head)
 
@@ -68,7 +68,7 @@ The pin numbers are the ones molded into the plug, on the side opposite the latc
 - **Laser ON / OFF.** OFF is always available and is also bound to **Esc**, anywhere in the program, including while one of its dialogs is open (the one exception is a file dialog drawn by the operating system). ON is disabled while `GET_ALARM` reports `INTERLOCK`. **Opening the interlock only pauses the laser: it starts emitting again by itself, within seconds, when the interlock closes.** The GUI therefore still counts it as on (no shutdown, and it asks before closing). Press LASER OFF before closing the interlock and it stays off. Whether the laser is on is read back from the laser with each status read, so the display stays right if it was already running when you connected, was switched from the Console, or shut itself down; the Console notes it when the laser's report differs from the last button pressed. LASER OFF is sent up to three times until the laser acknowledges it. If it never does, or contact is lost while the laser is on, a warning says the laser may still be on, and a window that was closing stays open.
 - **Mode.** Power mode (constant power) is the default; current mode is selectable and asks for confirmation, unless the laser is already running in current mode (then Apply only changes the current). Power setpoints are capped at 22 mW, the laser's real limit, although `GET_PWR_LIM` reports 25 mW. Current mode allows up to 0.95 × `GET_CUR_LIM`. The setpoint box's tooltip shows the limit.
 - **Live chart.** Diode current (left axis, mA) and output power (right axis, mW) on one time axis. The window can be 1 min, 10 min, 1 h or all data, and you can pause/resume, clear, and save a PNG. The chart keeps the latest 100,000 readings of each curve exactly as read (5.5 h at 5 Hz, 14 h at 2 Hz). In a longer run, **All** still goes back to the start: the older part is kept as the lowest and highest of each stretch of readings (25,000 points or more, many more than the chart has pixels), so a brief dropout or peak stays visible at its full size. The CSV log is the complete record.
-- **No shutdown with the laser on.** While the laser is on, the computer won't log out, shut down or sleep: the shut-down dialog names FCD488 Control and the reason ("Laser is on: turn it off in FCD488 Control first"). On Linux this uses the desktop session and logind (needs the system's `python3-dbus`, standard on Mint/Ubuntu), so `reboot` in a terminal is refused too; on Windows it uses the standard shutdown-block reason (not yet tested on Windows). If the system terminates the app anyway, it turns the laser off on the way out. A crash or power cut can't be caught.
+- **No shutdown with the laser on.** While the laser is on, the computer won't log out, shut down or sleep: the shut-down dialog names FCD488 Control and the reason ("Laser is on: turn it off in FCD488 Control first"). On Linux this uses the desktop session and logind (needs the system's `python3-dbus`, standard on Mint/Ubuntu), so `reboot` in a terminal is refused too; on Windows it uses the standard shutdown-block reason, so Windows shows "Closing 1 app and restarting" with FCD488 Control and that reason, and **Cancel** returns to the program. If the system ends the app anyway (on Windows: **Restart anyway**, or a forced shutdown), it turns the laser off on the way out. On Windows only the sleep that starts by itself when the computer is idle is held off: a sleep you ask for (Start menu, power button, closing a laptop's lid) can't be refused by a program, so turn the laser off first. A crash or power cut can't be caught.
 - **Logging.** CSV at the poll rate: time, current, power, mode, setpoint, temperatures, alarms, warnings, state and the laser's raw status replies.
 - **Show waveguide temperature** adds a plot under the chart: the waveguide temperature and the setpoint the laser is currently using (it retunes the waveguide during warm-up and while running). Its scale fits the part in view. Diode and base-plate temperatures aren't plotted; they're watched and warned about instead.
 - **Status** is read every 3 s: base plate, diode and waveguide temperatures with their setpoints, both TEC currents, interlock (open/closed, taken from `GET_ALARM`), alarms, operating hours and firmware.
@@ -107,7 +107,7 @@ Still open:
 1. **Alarm texts.** Only `CUR` and `INTERLOCK` appear in the manual. The base-plate and -5 V alarm names are guesses, matched loosely. Add the real texts to `_ALARM_CATALOG` in `fcd488_monitoring.py` once seen.
 2. **`QUERY`** decoding follows Table 10 and is partly unverified.
 3. The current limit read 850 mA on both lasers; the manual says 950 mA. The GUI uses what the laser reports.
-4. The shutdown guard is untested on Windows.
+4. **Windows** was tested in a Windows 11 virtual machine against a simulated laser on a serial port (December 2026), not yet with a real laser: the build, the self-test, connecting, ON/OFF, the port lock, CSV logging, and the shutdown guard (restart blocked, LASER OFF on *Restart anyway* and on a forced restart, sleep held off). Signing out and Find laser weren't tried there.
 
 ## Files
 
