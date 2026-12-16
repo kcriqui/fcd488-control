@@ -11,8 +11,16 @@ during log-out, so its "turn the laser off?" prompt never ran. While the guard i
     - a logind "block" inhibitor for shutdown and sleep: `reboot` / `shutdown` from a
       terminal are refused too.
 * Windows: ShutdownBlockReasonCreate gives the window a reason, and the GUI cancels the
-  end-session request (Qt's commitDataRequest), so Windows shows "FCD488 Control is
-  preventing shutdown: <reason>". Not tested on Windows yet.
+  end-session request (Qt's commitDataRequest), so Windows shows "Closing 1 app and
+  restarting", this app and the reason, with Cancel and "Restart anyway".
+  SetThreadExecutionState holds off the sleep Windows starts by itself when the computer
+  is idle. A sleep the user asks for (Start menu, power button, closing the lid) can't
+  be refused by a program on Windows.
+  Tested in a Windows 11 virtual machine (2026-12-15). The block only works when the
+  program is a single process: Windows closes a windowless parent process at once and
+  its child goes with it, so a PyInstaller --onefile exe (bootloader + program) or a
+  start through a venv's python launcher is restarted without any warning. That is why
+  build_exe.bat makes a folder (--onedir).
 """
 
 from __future__ import annotations
@@ -25,6 +33,9 @@ import threading
 from PySide6.QtCore import QObject, Signal
 
 REASON = "Laser is on: turn it off in FCD488 Control first"
+
+# SetThreadExecutionState flags: keep the system awake, until told otherwise.
+_ES_CONTINUOUS, _ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
 
 _LINUX_HELPER = r'''
 import sys
@@ -105,13 +116,25 @@ class ShutdownGuard(QObject):
 
     # -- Windows -------------------------------------------------------------
     def _windows(self, on: bool) -> None:
+        # Both calls belong to the thread that makes them (the GUI thread, which owns the
+        # window): set_active is only ever called from there.
         import ctypes
         from ctypes import wintypes
-        user32 = ctypes.windll.user32
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
         hwnd = wintypes.HWND(int(self.window.winId()))
+        kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        kernel32.SetThreadExecutionState.restype = wintypes.DWORD
         if on:
             user32.ShutdownBlockReasonCreate.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
-            user32.ShutdownBlockReasonCreate(hwnd, REASON)
+            user32.ShutdownBlockReasonCreate.restype = wintypes.BOOL
+            blocked = user32.ShutdownBlockReasonCreate(hwnd, REASON)
+            awake = kernel32.SetThreadExecutionState(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+            self.note.emit("Laser on: " + "; ".join((
+                "shutdown, restart and sign-out blocked" if blocked
+                else "could NOT block shutdown, restart and sign-out",
+                "automatic sleep held off" if awake else "could NOT hold off automatic sleep")))
         else:
             user32.ShutdownBlockReasonDestroy.argtypes = [wintypes.HWND]
             user32.ShutdownBlockReasonDestroy(hwnd)
+            kernel32.SetThreadExecutionState(_ES_CONTINUOUS)
+            self.note.emit("Shutdown and sign-out no longer blocked")
