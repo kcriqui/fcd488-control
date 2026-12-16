@@ -118,6 +118,7 @@ Still open:
 - `fcd488_monitoring.py`: alarm descriptions, the warnings this tool works out, and the Stable check. No GUI dependencies.
 - `fcd488_simulator.py`: a simulated laser for development and tests (`--simulator`, `--selftest`).
 - `run.sh`: starts the program on Linux, setting up `.venv` on the first run.
+- `build_exe.bat`: builds the Windows folder and zip. `collect_licenses.py` is its last step: it takes out the Qt parts the program doesn't use and adds the `licenses` folder, using the texts in `third-party-licenses/` for the packages that ship none.
 - `docs/sapphire-commands.md`: the Coherent Sapphire serial commands the FCD488 also accepts.
 - `shutdown_guard.py`: blocks shutdown, log-out and sleep while the laser is on.
 - `tools/`: bench experiment scripts used during development (they switch the laser on and off; close the GUI first, and run them only with the output into a power sensor).
@@ -125,4 +126,4 @@ Still open:
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Copyright © 2026 Starlight Photonics. A built exe also contains Qt for Python (PySide6, LGPL v3), pyqtgraph (MIT), pySerial (BSD) and NumPy (BSD).
+MIT, see [LICENSE](LICENSE). Copyright © 2026 Starlight Photonics. The Windows build also contains Python (PSF License), Qt and Qt for Python (PySide6, LGPL v3), pyqtgraph (MIT), pySerial (BSD), NumPy (BSD) and colorama (BSD); their licence texts and a list are in its `licenses` folder.
