@@ -92,10 +92,20 @@ class ShutdownGuard(QObject):
     # -- Linux ---------------------------------------------------------------
     def _linux_start(self) -> None:
         python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else "python3"
+        # A packaged build (PyInstaller) runs with LD_LIBRARY_PATH pointing at its own
+        # copies of system libraries. The helper is the system's Python and must load the
+        # system's libraries, so it gets the path as it was before.
+        env = dict(os.environ)
+        if getattr(sys, "frozen", False):
+            before = env.pop("LD_LIBRARY_PATH_ORIG", None)
+            if before is None:
+                env.pop("LD_LIBRARY_PATH", None)
+            else:
+                env["LD_LIBRARY_PATH"] = before
         self._proc = subprocess.Popen(
             [python, "-I", "-c", _LINUX_HELPER, self.app_name, REASON],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True)
+            text=True, env=env)
         proc = self._proc
 
         def relay() -> None:
